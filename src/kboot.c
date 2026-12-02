@@ -183,6 +183,45 @@ static int dt_set_rng_seed_adt(int node)
     return 0;
 }
 
+/*
+ * T8015's display pipe (AppleMobileDispH10P): iBoot leaves layer 0 scanning
+ * the boot framebuffer, and its format word says how the pipe reads the
+ * pixels. Format code 0x3020 is a 2:10:10:10 extended-range linear encoding:
+ * each channel is linear light, 384 is black and 894 is white. Linux writes
+ * ordinary gamma-encoded 0..1023 values unless it is told.
+ */
+#define T8015_DISP_VERSION     0x46020
+#define T8015_DISP_LAYER0_CTRL 0x50004
+#define T8015_DISP_LAYER0_FMT  0x5001c
+#define T8015_FMT_XR10_LINEAR  0x3020
+
+static bool fb_is_extended_linear(void)
+{
+    if (chip_id != T8015 || (cur_boot_args.video.depth & 0xff) != 30)
+        return false;
+
+    int adt_path[8];
+    if (adt_path_offset_trace(adt, "/arm-io/disp0", adt_path) < 0)
+        return false;
+
+    u64 base, size;
+    if (adt_get_reg(adt, adt_path, "reg", 0, &base, &size) < 0 || size <= T8015_DISP_LAYER0_FMT)
+        return false;
+
+    u32 version = read32(base + T8015_DISP_VERSION);
+    if (version != 0x41 && version != 0x42)
+        return false;
+    if (!(read32(base + T8015_DISP_LAYER0_CTRL) & BIT(31)))
+        return false;
+
+    u32 v = read32(base + T8015_DISP_LAYER0_FMT);
+    u32 code = (((v >> 26) & 3) << 16) | (((v >> 24) & 3) << 12) | (!!(v & 0x6000) << 8) |
+               ((((v >> 23) & 1) << 4) + 0x10);
+
+    printf("display: T8015 layer 0 format 0x%08x (code 0x%x)\n", v, code);
+    return code == T8015_FMT_XR10_LINEAR;
+}
+
 static int dt_set_fb(void)
 {
     if (!cur_boot_args.video.base) {
@@ -239,6 +278,12 @@ static int dt_set_fb(void)
 
     if (fdt_setprop_string(dt, fb, "format", format))
         bail("FDT: couldn't set framebuffer format\n");
+
+    if (fb_is_extended_linear()) {
+        if (fdt_setprop_empty(dt, fb, "apple,extended-linear"))
+            bail("FDT: couldn't set framebuffer apple,extended-linear\n");
+        printf("FDT: framebuffer is extended-range linear\n");
+    }
 
     fdt_delprop(dt, fb, "status"); // may fail if it does not exist
 
