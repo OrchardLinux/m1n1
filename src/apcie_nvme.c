@@ -180,6 +180,8 @@
 #define TAG_READ        1
 #define ENABLE_TIMEOUT  30000000
 #define COMMAND_TIMEOUT 5000000
+/* How long a completion's command ID may trail its phase, in us */
+#define CQE_SETTLE_TIMEOUT 1000
 
 struct apcie_tunable {
     u32 offset, mask, value;
@@ -397,6 +399,8 @@ static void *identify_buf;
 static bool powered, port_started, link_up, nvmmu_started, dart_started, controller_on, initialized;
 static const struct apcie_soc *soc;
 static u32 max_blocks;
+/* Completions whose command ID landed after their phase */
+static u32 cqe_rereads;
 
 static int t8010_setup_link(void);
 
@@ -1227,12 +1231,14 @@ static int submit(struct queue *q, struct nvme_sqe *cmd)
     write32(BAR_CPU + NVME_DOORBELL + 2 * q->qid * doorbell_stride, q->sq_tail);
 
     u64 timeout = timeout_calculate(COMMAND_TIMEOUT);
+    volatile struct nvme_cqe *slot = &q->cq[q->cq_head];
     struct nvme_cqe cqe;
+
+    /* The phase alone first, as Linux's nvme_cqe_pending() does */
     while (true) {
-        dc_civac_range(&q->cq[q->cq_head], sizeof(cqe));
+        dc_civac_range((void *)slot, sizeof(cqe));
         dma_rmb();
-        memcpy(&cqe, &q->cq[q->cq_head], sizeof(cqe));
-        if ((cqe.status & 1) == q->phase)
+        if ((slot->status & 1) == q->phase)
             break;
         if (timeout_expired(timeout)) {
             printf("apcie-nvme: opcode 0x%x: no completion (CSTS 0x%x)\n", cmd->opcode,
@@ -1241,14 +1247,34 @@ static int submit(struct queue *q, struct nvme_sqe *cmd)
         }
     }
 
+    /*
+     * Then the whole entry, from memory again: the queue is cached, and the
+     * line that showed the new phase can still hold the command ID this slot
+     * completed one pass through the queue earlier (on the A10X, cid 27 for
+     * 43 with 16 entries). Read until the ID is the command's own.
+     */
+    u64 settle = timeout_calculate(CQE_SETTLE_TIMEOUT);
+    bool reread = false;
+    while (true) {
+        dc_civac_range((void *)slot, sizeof(cqe));
+        dma_rmb();
+        memcpy(&cqe, (void *)slot, sizeof(cqe));
+        if (cqe.cid == cmd->cid || timeout_expired(settle))
+            break;
+        reread = true;
+    }
+    if (reread && cqe.cid == cmd->cid)
+        cqe_rereads++;
+
     q->cq_head = (q->cq_head + 1) % QUEUE_DEPTH;
     if (!q->cq_head)
         q->phase ^= 1;
     write32(BAR_CPU + NVME_DOORBELL + (2 * q->qid + 1) * doorbell_stride, q->cq_head);
 
-    if (cqe.sq_id != q->qid || cqe.cid != cmd->cid) {
-        printf("apcie-nvme: opcode 0x%x: unexpected completion (sqid %u/%u cid %u/%u)\n",
-               cmd->opcode, cqe.sq_id, q->qid, cqe.cid, cmd->cid);
+    /* sq_id is not compared: Apple's controllers leave it 0 (see nvme.c) */
+    if (cqe.cid != cmd->cid) {
+        printf("apcie-nvme: opcode 0x%x: unexpected completion (cid %u/%u)\n", cmd->opcode, cqe.cid,
+               cmd->cid);
         return -1;
     }
 
@@ -1496,7 +1522,8 @@ void apcie_nvme_shutdown(void)
     free_all();
     powered = port_started = link_up = nvmmu_started = dart_started = controller_on = initialized =
         false;
-    printf("apcie-nvme: shut down\n");
+    printf("apcie-nvme: shut down (%u completions read again)\n", cqe_rereads);
+    cqe_rereads = 0;
 }
 
 bool apcie_nvme_init(void)
