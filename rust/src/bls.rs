@@ -27,19 +27,60 @@ pub const XBOOTLDR: Uuid = uuid!("bc13c2ff-59e6-4262-a352-b275fd6f7172");
 pub const ROOT_ARM64: Uuid = uuid!("b921b045-1df0-41c3-af44-4c6f280d3fae");
 /// Roots of the 32-bit devices: the Discoverable Partitions type, and plain
 /// "Linux filesystem data" as Orchard's installer marks its LwVM partition.
-#[cfg(any(target_arch = "arm", test))]
 pub const ROOT_ARM: Uuid = uuid!("69dad710-2ce4-4e3c-b16c-21a1d49abed3");
-#[cfg(any(target_arch = "arm", test))]
 pub const LINUX_DATA: Uuid = uuid!("0fc63daf-8483-4772-8e79-3d69d8477de4");
 /// A 32-bit ARM zImage, at offset 36
-#[cfg(target_arch = "arm")]
 const ZIMAGE_MAGIC: [u8; 4] = [0x18, 0x28, 0x6f, 0x01];
+
+/// Target-specific BLS policy. Keeping it explicit lets the host test suite
+/// exercise both builds while production still selects only its compile-time
+/// architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Each production build constructs only its target's policy.
+enum Policy {
+    Aa64,
+    Arm,
+}
+
+impl Policy {
+    fn architecture(self) -> &'static str {
+        match self {
+            Self::Aa64 => "aa64",
+            Self::Arm => "arm",
+        }
+    }
+
+    fn accepts_root(self, kind: Uuid) -> bool {
+        match self {
+            Self::Aa64 => kind == ROOT_ARM64,
+            // Keep the ARM build's existing compatibility with the arm64
+            // discoverable type as well as its two native root types.
+            Self::Arm => matches!(kind, ROOT_ARM64 | ROOT_ARM | LINUX_DATA),
+        }
+    }
+
+    fn kernel_problem(self, head: &[u8; 64]) -> Option<&'static str> {
+        match self {
+            Self::Aa64 if head[..2] == [0x1f, 0x8b] || head[56..60] == *b"ARM\x64" => None,
+            Self::Aa64 => Some("not an arm64 Image"),
+            Self::Arm if head[36..40] == ZIMAGE_MAGIC => None,
+            Self::Arm => Some("not a 32-bit zImage"),
+        }
+    }
+
+    fn root_problem(self) -> &'static str {
+        match self {
+            Self::Aa64 => "root=PARTUUID is not an arm64 root partition on this disk",
+            Self::Arm => "root=PARTUUID is not an ARM root partition on this disk",
+        }
+    }
+}
 
 /// The BLS architecture this build boots: a 32-bit zImage on the ARMv7 build.
 #[cfg(not(target_arch = "arm"))]
-const ARCHITECTURE: &str = "aa64";
+const BUILD_POLICY: Policy = Policy::Aa64;
 #[cfg(target_arch = "arm")]
-const ARCHITECTURE: &str = "arm";
+const BUILD_POLICY: Policy = Policy::Arm;
 
 const ENTRIES_DIR: &str = "/loader/entries";
 const MAX_ENTRIES: usize = 64;
@@ -455,6 +496,20 @@ where
     IO::Error: core::fmt::Debug,
     F: Fn(u64, Option<u64>) -> IO,
 {
+    with_entries_policy(open, devicetree, BUILD_POLICY, then)
+}
+
+fn with_entries_policy<IO, F, R>(
+    open: F,
+    devicetree: Wanted,
+    policy: Policy,
+    then: impl FnOnce(&Dir<IO>, Listing) -> Result<R, String>,
+) -> Result<R, String>
+where
+    IO: ReadWriteSeek,
+    IO::Error: core::fmt::Debug,
+    F: Fn(u64, Option<u64>) -> IO,
+{
     let mut boot = None;
     let mut boots = 0;
     let mut roots = Vec::new();
@@ -462,11 +517,7 @@ where
         if part.kind == XBOOTLDR {
             boots += 1;
             boot = Some((part.first, part.blocks));
-        } else if part.kind == ROOT_ARM64 {
-            roots.push(part.id);
-        }
-        #[cfg(any(target_arch = "arm", test))]
-        if part.kind == ROOT_ARM || part.kind == LINUX_DATA {
+        } else if policy.accepts_root(part.kind) {
             roots.push(part.id);
         }
     }
@@ -535,7 +586,7 @@ where
                 continue;
             }
         };
-        check(&mut entry, &root_dir, &roots, devicetree);
+        check(&mut entry, &root_dir, &roots, devicetree, policy);
         entries.push(entry);
     }
     entries.sort_by(entry_cmp);
@@ -727,18 +778,25 @@ fn probe<IO: ReadWriteSeek>(dir: &Dir<IO>, path: &str) -> Result<(u64, [u8; 64])
     Ok((size, head))
 }
 
-fn check<IO: ReadWriteSeek>(entry: &mut Entry, dir: &Dir<IO>, roots: &[Uuid], devicetree: Wanted) {
+fn check<IO: ReadWriteSeek>(
+    entry: &mut Entry,
+    dir: &Dir<IO>,
+    roots: &[Uuid],
+    devicetree: Wanted,
+    policy: Policy,
+) {
     let mut problems = Vec::new();
     for key in ["devicetree-overlay", "efi", "uki"] {
         if entry.get(key).is_some() {
             problems.push(format!("{} is not supported", key));
         }
     }
+    let architecture = policy.architecture();
     if entry
         .get("architecture")
-        .is_some_and(|a| !a.eq_ignore_ascii_case(ARCHITECTURE))
+        .is_some_and(|a| !a.eq_ignore_ascii_case(architecture))
     {
-        problems.push(format!("architecture is not {}", ARCHITECTURE));
+        problems.push(format!("architecture is not {}", architecture));
     }
     for key in ["linux", "devicetree"] {
         if entry.all(key).count() != 1 {
@@ -747,14 +805,11 @@ fn check<IO: ReadWriteSeek>(entry: &mut Entry, dir: &Dir<IO>, roots: &[Uuid], de
     }
     if let Some(path) = entry.get("linux") {
         match probe(dir, path) {
-            #[cfg(not(target_arch = "arm"))]
-            Ok((_, head)) if head[..2] == [0x1f, 0x8b] || head[56..60] == *b"ARM\x64" => {}
-            #[cfg(not(target_arch = "arm"))]
-            Ok(_) => problems.push(format!("{}: not an arm64 Image", path)),
-            #[cfg(target_arch = "arm")]
-            Ok((_, head)) if head[36..40] == ZIMAGE_MAGIC => {}
-            #[cfg(target_arch = "arm")]
-            Ok(_) => problems.push(format!("{}: not a 32-bit zImage", path)),
+            Ok((_, head)) => {
+                if let Some(problem) = policy.kernel_problem(&head) {
+                    problems.push(format!("{}: {}", path, problem));
+                }
+            }
             Err(problem) => problems.push(problem),
         }
     }
@@ -786,9 +841,7 @@ fn check<IO: ReadWriteSeek>(entry: &mut Entry, dir: &Dir<IO>, roots: &[Uuid], de
     }
     match entry.root() {
         None => problems.push("options lack root=PARTUUID=".to_string()),
-        Some(root) if !roots.contains(&root) => {
-            problems.push("root=PARTUUID is not an arm64 root partition on this disk".to_string())
-        }
+        Some(root) if !roots.contains(&root) => problems.push(policy.root_problem().to_string()),
         Some(_) => {}
     }
     entry.problems = problems;
@@ -1243,10 +1296,29 @@ mod tests {
         read_entries(|lba, blocks| open_mem(disk, lba, blocks), dt)
     }
 
+    fn list_policy(
+        disk: &Rc<RefCell<Vec<u8>>>,
+        dt: Wanted,
+        policy: Policy,
+    ) -> Result<Listing, String> {
+        with_entries_policy(
+            |lba, blocks| open_mem(disk, lba, blocks),
+            dt,
+            policy,
+            |_, listing| Ok(listing),
+        )
+    }
+
     fn image() -> Vec<u8> {
         let mut img = vec![0u8; 128];
         img[56..60].copy_from_slice(b"ARM\x64");
         img
+    }
+
+    fn zimage() -> Vec<u8> {
+        let mut image = vec![0u8; 128];
+        image[36..40].copy_from_slice(&ZIMAGE_MAGIC);
+        image
     }
 
     const DTB: &[u8] = &[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 0];
@@ -1603,10 +1675,11 @@ mod tests {
 
     /// The same disk partitioned the way iOS does on the 32-bit devices: no
     /// GPT, an LwVM header naming the boot partition and a Linux root.
-    fn lwvm_disk(
+    fn lwvm_disk_with_root(
         files: &[(&str, &[u8])],
         scattered: bool,
         boot_blocks: u64,
+        root_kind: Uuid,
     ) -> Rc<RefCell<Vec<u8>>> {
         let d = disk(files, false);
         {
@@ -1634,7 +1707,7 @@ mod tests {
                 uuid!("11111111-2222-4333-8444-555555555555"),
                 boot_blocks,
             );
-            part(1, LINUX_DATA, Uuid::parse_str(ROOT).unwrap(), 16);
+            part(1, root_kind, Uuid::parse_str(ROOT).unwrap(), 16);
             let boot_chunks = boot_blocks.div_ceil(16) as usize;
             for i in 0..1024usize {
                 let entry: u16 = if i >= 1 && i <= boot_chunks {
@@ -1663,9 +1736,97 @@ mod tests {
         d
     }
 
+    fn lwvm_disk(
+        files: &[(&str, &[u8])],
+        scattered: bool,
+        boot_blocks: u64,
+    ) -> Rc<RefCell<Vec<u8>>> {
+        lwvm_disk_with_root(files, scattered, boot_blocks, LINUX_DATA)
+    }
+
+    #[test]
+    fn arm_policy_checks_bls_architecture_zimage_dtb_and_linux_data_root() {
+        let entry = |architecture: &str, linux: &str, devicetree: &str| {
+            format!(
+                "title Test\narchitecture {}\nlinux {}\ndevicetree {}\n\
+                 options root=PARTUUID={} rw\n",
+                architecture, linux, devicetree, ROOT
+            )
+        };
+        let good = entry("arm", "/arm/zImage", "/arm/t8010-p105.dtb");
+        let bad_architecture = entry("aa64", "/arm/zImage", "/arm/t8010-p105.dtb");
+        let bad_magic = entry("arm", "/arm/Image", "/arm/t8010-p105.dtb");
+        let bad_dtb = entry("arm", "/arm/zImage", "/arm/t8010-p104.dtb");
+        let zimage = zimage();
+        let image = vec![0u8; 128];
+        let files: Vec<(&str, &[u8])> = vec![
+            ("/loader/entries/good.conf", good.as_bytes()),
+            (
+                "/loader/entries/bad-architecture.conf",
+                bad_architecture.as_bytes(),
+            ),
+            ("/loader/entries/bad-magic.conf", bad_magic.as_bytes()),
+            ("/loader/entries/bad-dtb.conf", bad_dtb.as_bytes()),
+            ("/arm/zImage", &zimage),
+            ("/arm/Image", &image),
+            ("/arm/t8010-p105.dtb", DTB),
+            ("/arm/t8010-p104.dtb", DTB),
+        ];
+
+        let d = lwvm_disk(&files, false, BOOT_BLOCKS);
+        let listing = list_policy(&d, Wanted::Board("p105"), Policy::Arm).unwrap();
+        let get = |id: &str| listing.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert!(get("good").bootable(), "{:?}", get("good").problems);
+        assert_eq!(get("good").root(), Uuid::try_parse(ROOT).ok());
+        assert_eq!(
+            get("bad-architecture").problems,
+            ["architecture is not arm"]
+        );
+        assert_eq!(
+            get("bad-magic").problems,
+            ["/arm/Image: not a 32-bit zImage"]
+        );
+        assert_eq!(
+            get("bad-dtb").problems,
+            ["devicetree is not for this board (p105)"]
+        );
+
+        let aa64 = list_policy(&d, Wanted::Board("p105"), Policy::Aa64).unwrap();
+        let under_aa64 = aa64
+            .entries
+            .iter()
+            .find(|entry| entry.id == "good")
+            .unwrap();
+        assert_eq!(
+            under_aa64.problems,
+            [
+                "architecture is not aa64",
+                "/arm/zImage: not an arm64 Image",
+                "root=PARTUUID is not an arm64 root partition on this disk",
+            ]
+        );
+
+        let wrong_root = lwvm_disk_with_root(
+            &files,
+            false,
+            BOOT_BLOCKS,
+            uuid!("11111111-1111-4111-8111-111111111111"),
+        );
+        let listing = list_policy(&wrong_root, Wanted::Board("p105"), Policy::Arm).unwrap();
+        let good = listing
+            .entries
+            .iter()
+            .find(|entry| entry.id == "good")
+            .unwrap();
+        assert_eq!(
+            good.problems,
+            ["root=PARTUUID is not an ARM root partition on this disk"]
+        );
+    }
+
     #[test]
     fn lwvm_disks() {
-        let img = image();
+        let img = zimage();
         let a = entry_text("Omarchy", "6.18.2-orchard");
         let files: Vec<(&str, &[u8])> = vec![
             (
@@ -1677,7 +1838,7 @@ mod tests {
             ("/tok/6.18.2-orchard/t8010-j71b.dtb", DTB),
         ];
         let d = lwvm_disk(&files, false, BOOT_BLOCKS);
-        let listing = list(&d, Wanted::File("t8010-j71b.dtb")).unwrap();
+        let listing = list_policy(&d, Wanted::File("t8010-j71b.dtb"), Policy::Arm).unwrap();
         let [good] = &listing.entries[..] else {
             panic!()
         };
