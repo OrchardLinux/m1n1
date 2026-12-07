@@ -24,6 +24,7 @@ pub(crate) fn alloc_sector_buf() -> Box<SectorBuffer> {
 
 pub struct MainStorage {
     offset: u64,
+    limit: Option<u64>,
     lba: Option<u64>,
     buf: Box<SectorBuffer>,
     pos: u64,
@@ -33,6 +34,19 @@ impl MainStorage {
     pub fn new(offset: u64) -> MainStorage {
         MainStorage {
             offset: offset,
+            limit: None,
+            lba: None,
+            buf: alloc_sector_buf(),
+            pos: 0,
+        }
+    }
+
+    /// A partition view starting at `offset`, limited to `blocks` 4 KiB
+    /// blocks. An unrepresentable size becomes an empty view and fails closed.
+    pub fn bounded(offset: u64, blocks: u64) -> MainStorage {
+        MainStorage {
+            offset,
+            limit: Some(blocks.checked_mul(SECTOR_SIZE as u64).unwrap_or(0)),
             lba: None,
             buf: alloc_sector_buf(),
             pos: 0,
@@ -47,27 +61,34 @@ impl fatfs::IoBase for MainStorage {
 impl fatfs::Read for MainStorage {
     fn read(&mut self, mut buf: &mut [u8]) -> Result<usize, Self::Error> {
         let mut read = 0;
+        let end = self
+            .pos
+            .checked_add(u64::try_from(buf.len()).map_err(|_| ())?)
+            .ok_or(())?;
+        if self.limit.map_or(false, |limit| end > limit) {
+            return Err(());
+        }
 
         while !buf.is_empty() {
             let lba = self.pos / SECTOR_SIZE as u64;
-            let off = self.pos as usize % SECTOR_SIZE;
+            let off = (self.pos % SECTOR_SIZE as u64) as usize;
 
             if Some(lba) != self.lba {
-                self.lba = Some(lba);
-                let lba = lba + self.offset;
-                if !unsafe { main_storage_read(lba, self.buf.0.as_mut_ptr() as *mut c_void) } {
+                let physical = lba.checked_add(self.offset).ok_or(())?;
+                if !unsafe { main_storage_read(physical, self.buf.0.as_mut_ptr() as *mut c_void) } {
                     println!(
                         "main_storage_read({}) failed (partition at block {}, byte {})",
-                        lba, self.offset, self.pos
+                        physical, self.offset, self.pos
                     );
                     return Err(());
                 }
+                self.lba = Some(lba);
             }
             let copy_len = min(SECTOR_SIZE - off, buf.len());
             buf[..copy_len].copy_from_slice(&self.buf.0[off..off + copy_len]);
             buf = &mut buf[copy_len..];
             read += copy_len;
-            self.pos += copy_len as u64;
+            self.pos = self.pos.checked_add(copy_len as u64).ok_or(())?;
         }
         Ok(read)
     }
@@ -84,11 +105,15 @@ impl fatfs::Write for MainStorage {
 
 impl fatfs::Seek for MainStorage {
     fn seek(&mut self, from: SeekFrom) -> Result<u64, Self::Error> {
-        self.pos = match from {
+        let pos = match from {
             SeekFrom::Start(n) => n,
-            SeekFrom::End(_n) => panic!("SeekFrom::End not supported"),
+            SeekFrom::End(n) => self.limit.ok_or(())?.checked_add_signed(n).ok_or(())?,
             SeekFrom::Current(n) => self.pos.checked_add_signed(n).ok_or(())?,
         };
+        if self.limit.map_or(false, |limit| pos > limit) {
+            return Err(());
+        }
+        self.pos = pos;
         Ok(self.pos)
     }
 }
