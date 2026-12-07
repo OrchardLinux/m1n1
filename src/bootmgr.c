@@ -20,7 +20,7 @@
 #define KERNEL_ALIGN        (2 << 20)
 #define MAX_NAME            256
 #define ARM64_MAGIC         0x644d5241 /* "ARM\x64" */
-#define BOOT_EVIDENCE_COUNT 5
+#define BOOT_EVIDENCE_COUNT 7
 
 struct boot_evidence {
     const char *name;
