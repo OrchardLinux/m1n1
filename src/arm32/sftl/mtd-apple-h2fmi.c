@@ -879,6 +879,7 @@ static struct h2fmi flash;
 static struct apple_ppn flash_ppn;
 static struct apple_sftl *flash_sftl;
 static u32 flash_pages;
+static u32 flash_map_runs;
 
 static const struct apple_ppn_ops flash_ops = {
 	.read_page = h2fmi_ppn_read,
@@ -973,6 +974,7 @@ bool main_storage_init(void)
 
 	if (flash_sftl)
 		return true;
+	flash_map_runs = 0;
 
 	ret = flash_controller_init();
 	if (ret)
@@ -997,9 +999,15 @@ bool main_storage_init(void)
 
 	apple_sftl_get_info(flash_sftl, &info);
 	flash_pages = info.disk_pages;
+	flash_map_runs = info.nr_runs;
 	printf("Storage: %u blocks of 4 KiB, %u map runs, ready after %lu ms\n", flash_pages,
 	       info.nr_runs, ticks_to_msecs(get_ticks() - start));
 	return true;
+}
+
+u32 main_storage_map_runs(void)
+{
+	return flash_map_runs;
 }
 
 bool main_storage_read(u64 lba, u64 *bfr)
@@ -1029,6 +1037,7 @@ void main_storage_shutdown(void)
 {
 	apple_sftl_free(flash_sftl);
 	flash_sftl = NULL;
+	flash_map_runs = 0;
 }
 
 bool main_storage_flush(void)

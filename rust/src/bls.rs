@@ -924,6 +924,44 @@ pub unsafe extern "C" fn rust_boot_entries(
 }
 
 #[repr(C)]
+struct ChosenProperty {
+    name: *const c_char,
+    value: *mut c_char,
+}
+
+const BOOT_EVIDENCE_COUNT: usize = 5;
+// Stable /chosen string properties for the installed-boot receipt. Counts and
+// sizes use unsigned decimal text; the BLS ID is its entry file stem.
+const BOOT_EVIDENCE_NAMES: [&[u8]; BOOT_EVIDENCE_COUNT] = [
+    b"orchard,m1n1-bls-entry\0",
+    b"orchard,m1n1-sftl-map-runs\0",
+    b"orchard,m1n1-linux-bytes\0",
+    b"orchard,m1n1-initrd-bytes\0",
+    b"orchard,m1n1-devicetree-bytes\0",
+];
+
+fn c_string(mut value: String) -> *mut c_char {
+    value.retain(|c| c != '\0');
+    let mut bytes = value.into_bytes();
+    bytes.push(0);
+    bytes.leak().as_mut_ptr() as *mut c_char
+}
+
+fn boot_evidence(loaded: &Loaded, map_runs: u32) -> [ChosenProperty; BOOT_EVIDENCE_COUNT] {
+    let values = [
+        loaded.id.clone(),
+        map_runs.to_string(),
+        loaded.linux.1.to_string(),
+        loaded.initrd.1.to_string(),
+        loaded.devicetree.1.to_string(),
+    ];
+    core::array::from_fn(|i| ChosenProperty {
+        name: BOOT_EVIDENCE_NAMES[i].as_ptr() as *const c_char,
+        value: c_string(values[i].clone()),
+    })
+}
+
+#[repr(C)]
 pub struct BootFiles {
     kernel: *mut c_void,
     kernel_size: c_size_t,
@@ -932,6 +970,7 @@ pub struct BootFiles {
     devicetree: *mut c_void,
     devicetree_size: c_size_t,
     options: *mut c_char,
+    evidence: [ChosenProperty; BOOT_EVIDENCE_COUNT],
 }
 
 extern "C" {
@@ -950,6 +989,7 @@ pub unsafe extern "C" fn rust_boot_entry_load(
     id: *const c_char,
     devicetree: *const c_char,
     splash: bool,
+    map_runs: u32,
     files: *mut BootFiles,
 ) -> c_int {
     let id = match id.is_null() {
@@ -982,6 +1022,7 @@ pub unsafe extern "C" fn rust_boot_entry_load(
                 "bls: loaded {}: linux {} bytes, initrd {} bytes, devicetree {} bytes",
                 loaded.id, loaded.linux.1, loaded.initrd.1, loaded.devicetree.1
             );
+            let evidence = boot_evidence(&loaded, map_runs);
             let mut options = loaded.options.into_bytes();
             options.retain(|&b| b != 0);
             options.push(0);
@@ -994,6 +1035,7 @@ pub unsafe extern "C" fn rust_boot_entry_load(
                     devicetree: loaded.devicetree.0 as *mut c_void,
                     devicetree_size: loaded.devicetree.1,
                     options: options.leak().as_mut_ptr() as *mut c_char,
+                    evidence,
                 };
             }
             0
@@ -1019,6 +1061,39 @@ mod tests {
     const BOOT_LBA: u64 = 16;
     const BOOT_BLOCKS: u64 = 10240; // 40 MiB: FAT32 with 512-byte clusters
     const ROOT: &str = "4d6c1a2b-0000-4000-8000-000000000001";
+
+    #[test]
+    fn boot_evidence_has_stable_chosen_names_and_decimal_values() {
+        let loaded = Loaded {
+            linux: (core::ptr::null_mut(), 7_654_321),
+            initrd: (core::ptr::null_mut(), 123_456),
+            devicetree: (core::ptr::null_mut(), 45_678),
+            options: String::new(),
+            id: "orchard-armv7\0entry".to_string(),
+        };
+        let properties = boot_evidence(&loaded, 265);
+        let actual: Vec<(String, String)> = properties
+            .iter()
+            .map(|property| unsafe {
+                (
+                    CStr::from_ptr(property.name).to_str().unwrap().to_string(),
+                    CStr::from_ptr(property.value).to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            actual,
+            [
+                ("orchard,m1n1-bls-entry", "orchard-armv7entry"),
+                ("orchard,m1n1-sftl-map-runs", "265"),
+                ("orchard,m1n1-linux-bytes", "7654321"),
+                ("orchard,m1n1-initrd-bytes", "123456"),
+                ("orchard,m1n1-devicetree-bytes", "45678"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+    }
 
     #[derive(Clone)]
     struct Mem {
