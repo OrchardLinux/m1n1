@@ -9,6 +9,7 @@
 #include "../types.h"
 #include "../uart.h"
 #include "../utils.h"
+#include "../wdt.h"
 #include "../xnuboot.h"
 #include "a32_crumb.h"
 
@@ -417,6 +418,7 @@ void _start_c(void *boot_args, void *base)
     uart_puts("Initializing");
     get_device_info();
     a32_crumb_stage(CRUMB_DEVINFO);
+    wdt_early_init();
 
 #ifdef M1N1_DIAG_FB
     {
