@@ -1589,8 +1589,11 @@ static void usb_dwc2_handle_usbrst(dwc2_dev_t *dev)
     // usb_debug_printf("GINTMSK=%x after rst\n", read32(dev->regs + DWC2_GINTMSK));
 }
 
+#define EP_ABORT_TIMEOUT_US 1000
+
 static void usb_dwc2_ep_abort(dwc2_dev_t *dev, u8 ep)
 {
+    const char *timeout = NULL;
     dev->endpoints[ep].in_flight = 0;
     dev->endpoints[ep].xfer_in_progress = 0;
     dev->endpoints[ep].zlp_pending = false;
@@ -1600,34 +1603,38 @@ static void usb_dwc2_ep_abort(dwc2_dev_t *dev, u8 ep)
         // usb_debug_printf("EP%u IN abort\n", pep);
         if (read32(dev->regs + DWC2_DIEPCTL(pep)) & DWC2_DXEPCTLi_EnableEP) {
             set32(dev->regs + DWC2_DIEPCTL(pep), DWC2_DXEPCTLi_DisableEP);
-            while (1) {
-                if (read32(dev->regs + DWC2_DIEPINT(pep)) & DWC2_DIEPINT_EPDisabled) {
-                    break;
-                }
+            if (poll32(dev->regs + DWC2_DIEPINT(pep), DWC2_DIEPINT_EPDisabled,
+                       DWC2_DIEPINT_EPDisabled, EP_ABORT_TIMEOUT_US)) {
+                set32(dev->regs + DWC2_DIEPCTL(pep), DWC2_DXEPCTL_SetNAK);
+                timeout = "DIEPINT.EPDisabled";
             }
         }
         write32(dev->regs + DWC2_DIEPINT(pep), read32(dev->regs + DWC2_DIEPINT(pep)));
+        if (timeout)
+            usb_error_printf("EP%u IN: %s timed out\n", pep, timeout);
         return;
     }
     // usb_debug_printf("EP%u OUT abort\n", pep); // dir_out
     if (read32(dev->regs + DWC2_DOEPCTL(pep)) & DWC2_DXEPCTLi_EnableEP) {
         write32(dev->regs + DWC2_GINTSTS, DWC2_GINTSTS_GOUTNakEff);
         set32(dev->regs + DWC2_DCTL, DWC2_DCTL_SGOUTNak);
-        while (1) {
-            if (read32(dev->regs + DWC2_GINTSTS) & DWC2_GINTSTS_GOUTNakEff) {
-                break;
-            }
-        }
-        write32(dev->regs + DWC2_GINTSTS, DWC2_GINTSTS_GOUTNakEff);
-        set32(dev->regs + DWC2_DOEPCTL(pep), DWC2_DXEPCTLi_DisableEP | DWC2_DXEPCTL_SetNAK);
-        while (1) {
-            if (read32(dev->regs + DWC2_DOEPINT(pep)) & DWC2_DOEPINT_EPDisabled) {
-                break;
-            }
+        if (poll32(dev->regs + DWC2_GINTSTS, DWC2_GINTSTS_GOUTNakEff, DWC2_GINTSTS_GOUTNakEff,
+                   EP_ABORT_TIMEOUT_US)) {
+            /* Request a local NAK while global OUT NAK is unconfirmed. */
+            set32(dev->regs + DWC2_DOEPCTL(pep), DWC2_DXEPCTL_SetNAK);
+            timeout = "GINTSTS.GOUTNakEff";
+        } else {
+            write32(dev->regs + DWC2_GINTSTS, DWC2_GINTSTS_GOUTNakEff);
+            set32(dev->regs + DWC2_DOEPCTL(pep), DWC2_DXEPCTLi_DisableEP | DWC2_DXEPCTL_SetNAK);
+            if (poll32(dev->regs + DWC2_DOEPINT(pep), DWC2_DOEPINT_EPDisabled,
+                       DWC2_DOEPINT_EPDisabled, EP_ABORT_TIMEOUT_US))
+                timeout = "DOEPINT.EPDisabled";
         }
         set32(dev->regs + DWC2_DCTL, DWC2_DCTL_CGOUTNak);
     }
     write32(dev->regs + DWC2_DOEPINT(pep), read32(dev->regs + DWC2_DOEPINT(pep)));
+    if (timeout)
+        usb_error_printf("EP%u OUT: %s timed out\n", pep, timeout);
 }
 
 static void usb_dwc2_handle_event_connect_done(dwc2_dev_t *dev)
