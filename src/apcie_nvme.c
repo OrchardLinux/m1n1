@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Read-only NVMe for A9 (S8000, S8003), A10 (T8010) and A10X (T8011), where
+ * Read-only NVMe for A9 (S8000, S8003), A9X (S8001), A10 (T8010) and A10X
+ * (T8011), where
  * ANS is an NVMe endpoint behind the apcie (H8P/H9P) PCIe root complex instead
  * of an ASC-attached controller.
  *
@@ -36,6 +37,10 @@
 #define APCIE_REG_PHY_IP    11
 #define T8011_APCIE_REG_RC  13
 #define T8011_APCIE_REG_PHY 14
+/* S8001 has six ports too: rc, phy and phy-ip follow the twelve port windows */
+#define S8001_APCIE_REG_RC     13
+#define S8001_APCIE_REG_PHY    14
+#define S8001_APCIE_REG_PHY_IP 15
 
 #define RC_COMMON_CTL0           0x0004
 #define RC_COMMON_CTL1           0x0014
@@ -221,6 +226,22 @@ static const struct apcie_tunable port_tunables[] = {
     {0x013c, 0x00000002, 0x00000002}, {0x0140, 0x0073ffff, 0x00704c4b},
 };
 
+/*
+ * AppleS800xPCIe root complex offsets that differ between the S8003 and the
+ * S8001 (AppleS8001PCIe::_commonRegOffset); Linux's struct apple_s800x_regs.
+ * The port registers are those of port 0, the storage port.
+ */
+struct s800x_regs {
+    u32 stat;
+    u32 common_done;
+    u32 pre_ready_set; /* bit 0 set after the lane configuration, or 0 */
+    u32 nvme_mode0_val;
+    u32 nvme_mode1;
+    u32 port_pwr;
+    u32 port_refclk;
+    u32 port_ready;
+};
+
 static const struct apcie_tunable s8003_phy_tunables[] = {
     {0x0098, 0x0000000f, 0x00000000},
     {0x0154, 0x00f8ff00, 0x00000000},
@@ -257,6 +278,80 @@ static const struct apcie_tunable s8003_port_tunables[] = {
     {0x0090, 0x000000ff, 0x00000028}, {0x0130, 0x00000005, 0x00000005},
     {0x0134, 0x00000001, 0x00000001}, {0x0138, 0x00007f7f, 0x00000000},
     {0x013c, 0x00000003, 0x00000002}, {0x0140, 0x0073ffff, 0x00704c4b},
+};
+
+static const struct s800x_regs s8003_regs = {
+    .stat = S8003_RC_STAT,
+    .common_done = S8003_RC_COMMON_DONE,
+    .nvme_mode0_val = 1,
+    .nvme_mode1 = S8003_RC_NVME_MODE1,
+    .port_pwr = S8003_RC_PORT_PWR,
+    .port_refclk = S8003_RC_PORT_REFCLK,
+    .port_ready = S8003_RC_PORT_READY,
+};
+
+/*
+ * S8001 (A9X, iPad Pro 9.7-inch and 12.9-inch): AppleS800xPCIe and the TSMC
+ * PHY-IP block of the S8003, six ports and shifted root complex offsets
+ * (AppleS8001PCIe::_commonRegOffset, initCommon and _enableNVMeMode). Tunables
+ * from the j128 live ADT (iPadOS 16.7 iBoot), as in Linux's pcie-apple-h9p.c.
+ */
+static const struct s800x_regs s8001_regs = {
+    .stat = 0x0028,
+    .common_done = 0x0034,
+    .pre_ready_set = 0x0124,
+    .nvme_mode0_val = 0x101,
+    .nvme_mode1 = 0x0104,
+    .port_pwr = 0x0124,
+    .port_refclk = 0x0134,
+    .port_ready = 0x013c,
+};
+
+static const struct apcie_tunable s8001_phy_tunables[] = {
+    {0x0098, 0x0000000f, 0x00000000}, {0x0164, 0x00f8ff00, 0x00000000},
+    {0x08e0, 0x00000001, 0x00000001}, {0x0000, 0x0000318c, 0x00002108},
+    {0x0004, 0x0000318c, 0x00002108},
+};
+
+static const struct apcie_tunable s8001_rc_common_tunables[] = {
+    {0x0008, 0x7f7f7f7f, 0x00000000}, {0x000c, 0x00073f3f, 0x00043f00},
+    {0x0010, 0x00000700, 0x00000000}, {0x0018, 0x00ffffff, 0x000c0960},
+    {0x001c, 0x00001fff, 0x0000092c}, {0x0024, 0xffffffff, 0x00000000},
+    {0x002c, 0x000000ff, 0x00000009}, {0x0100, 0x30100010, 0x00000010},
+    {0x0108, 0x00000010, 0x00000000}, {0x010c, 0x00000007, 0x00000000},
+    {0x0110, 0x00073f3f, 0x00043f00}, {0x0120, 0x0003003f, 0x0001000f},
+    {0x0130, 0x000000ff, 0x0000000f}, {0x0138, 0x0000007f, 0x0000003e},
+    {0x0140, 0x00000707, 0x00000000}, {0x0144, 0x00073f3f, 0x00043f00},
+    {0x0180, 0x30100010, 0x00000000}, {0x01a0, 0x0003003f, 0x0001000f},
+    {0x01b0, 0x000000ff, 0x0000000f}, {0x01b8, 0x0000007f, 0x0000003e},
+    {0x01c0, 0x00000707, 0x00000000}, {0x01c4, 0x00073f3f, 0x00043f00},
+    {0x0200, 0x30100010, 0x00000000}, {0x0208, 0x00000010, 0x00000000},
+    {0x020c, 0x00000007, 0x00000000}, {0x0210, 0x00073f3f, 0x00043f00},
+    {0x0220, 0x0003003f, 0x0001000f}, {0x0230, 0x000000ff, 0x0000000f},
+    {0x0238, 0x0000007f, 0x0000003e}, {0x0240, 0x00000707, 0x00000000},
+    {0x0244, 0x00073f3f, 0x00043f00}, {0x0280, 0x30100010, 0x00000000},
+    {0x02a0, 0x0003003f, 0x0001000f}, {0x02b0, 0x000000ff, 0x0000000f},
+    {0x02b8, 0x0000007f, 0x0000003e}, {0x02c0, 0x00000707, 0x00000000},
+    {0x02c4, 0x00073f3f, 0x00043f00}, {0x0300, 0x30100010, 0x00000000},
+    {0x0320, 0x0003003f, 0x0001000f}, {0x0330, 0x000000ff, 0x0000000f},
+    {0x0338, 0x0000007f, 0x0000003e}, {0x0340, 0x00000707, 0x00000000},
+    {0x0344, 0x00073f3f, 0x00043f00}, {0x0380, 0x30100010, 0x00000000},
+    {0x03a0, 0x0003003f, 0x0001000f}, {0x03b0, 0x000000ff, 0x0000000f},
+    {0x03b8, 0x0000007f, 0x0000003e}, {0x03c0, 0x00000707, 0x00000000},
+    {0x03c4, 0x00073f3f, 0x00043f00},
+};
+
+static const struct apcie_tunable s8001_config_tunables[] = {
+    {0x0098, 0x0000000f, 0x00000000},
+    {0x0164, 0x00f8ff00, 0x00000000},
+    {0x08e0, 0x00000001, 0x00000001},
+};
+
+static const struct apcie_tunable s8001_port_tunables[] = {
+    {0x0090, 0x000000ff, 0x00000028}, {0x0130, 0x00000005, 0x00000005},
+    {0x0134, 0x00000001, 0x00000001}, {0x0138, 0x00007f7f, 0x00000000},
+    {0x013c, 0x00000003, 0x00000002}, {0x0140, 0x0073ffff, 0x00704c4b},
+    {0x0144, 0x0fff0fff, 0x00440089},
 };
 
 /*
@@ -350,6 +445,7 @@ struct apcie_soc {
     int (*setup_link)(void);
     int reg_rc;
     int reg_phy;
+    int reg_phy_ip;
     bool has_nand_sysclk;
     u32 l1ss_ctl1;
     u32 nvmmu_init_busy;
@@ -359,6 +455,9 @@ struct apcie_soc {
     /* S8000/S8003: phy-ip window with the driver's lane init, and tunables */
     bool has_phy_ip;
     struct apcie_tunables phy_tunables, config_tunables;
+    /* S8000/S8003/S8001: root complex offsets, common and port tunables */
+    const struct s800x_regs *s800x;
+    struct apcie_tunables rc_common_tunables, port_tunables;
 };
 
 struct nvme_sqe {
@@ -532,7 +631,7 @@ static int read_adt(void)
         get_reg(APCIE_PATH, APCIE_REG_NVMMU, &nvmmu_base, NULL) < 0 ||
         get_reg(APCIE_PATH, soc->reg_rc, &rc_base, NULL) < 0 ||
         get_reg(APCIE_PATH, soc->reg_phy, &phy_base, NULL) < 0 ||
-        (soc->has_phy_ip && get_reg(APCIE_PATH, APCIE_REG_PHY_IP, &phy_ip_base, NULL) < 0) ||
+        (soc->has_phy_ip && get_reg(APCIE_PATH, soc->reg_phy_ip, &phy_ip_base, NULL) < 0) ||
         get_reg(DART_PATH, 0, &dart_base, NULL) < 0 ||
         get_reg(GPIO_PATH, 0, &gpio_base, NULL) < 0 || get_gpio("function-perst", &perst_pin) < 0 ||
         (soc->setup_link == t8010_setup_link && get_gpio("function-clkreq", &clkreq_pin) < 0)) {
@@ -683,13 +782,17 @@ static int t8010_setup_link(void)
 /* AppleS8003PCIe initCommon */
 static int s8003_setup_common(void)
 {
+    const struct s800x_regs *r = soc->s800x;
+
     write32(rc_base + S8003_RC_LANE_CFG, S8003_RC_LANE_CFG_INIT);
-    if (wait32(rc_base + S8003_RC_STAT, S8003_RC_STAT_COMMON, S8003_RC_STAT_COMMON, 250000,
+    if (r->pre_ready_set)
+        set32(rc_base + r->pre_ready_set, BIT(0));
+    if (wait32(rc_base + r->stat, S8003_RC_STAT_COMMON, S8003_RC_STAT_COMMON, 250000,
                "common init"))
         return -1;
-    write32(rc_base + S8003_RC_COMMON_DONE, 1);
+    write32(rc_base + r->common_done, 1);
     apply_tunables(phy_base, soc->phy_tunables.regs, soc->phy_tunables.count);
-    apply_tunables(rc_base, s8003_rc_common_tunables, ARRAY_SIZE(s8003_rc_common_tunables));
+    apply_tunables(rc_base, soc->rc_common_tunables.regs, soc->rc_common_tunables.count);
     return 0;
 }
 
@@ -706,16 +809,16 @@ static int s8003_port_stop(void)
 
 static void s8003_port_off(void)
 {
-    clear32(rc_base + S8003_RC_PORT_REFCLK, BIT(0));
+    clear32(rc_base + soc->s800x->port_refclk, BIT(0));
     udelay(60);
-    clear32(rc_base + S8003_RC_PORT_PWR, S8003_RC_PORT_PWR_ON);
+    clear32(rc_base + soc->s800x->port_pwr, S8003_RC_PORT_PWR_ON);
     clear32(rc_base + S8003_RC_PORT_CTL, S8003_RC_PORT_CTL_ENABLE);
 }
 
 static bool s8003_port_on(void)
 {
     return (read32(rc_base + S8003_RC_PORT_CTL) & S8003_RC_PORT_CTL_ENABLE) &&
-           (read32(rc_base + S8003_RC_PORT_PWR) & S8003_RC_PORT_PWR_ON);
+           (read32(rc_base + soc->s800x->port_pwr) & S8003_RC_PORT_PWR_ON);
 }
 
 /*
@@ -724,6 +827,8 @@ static bool s8003_port_on(void)
  */
 static int s8003_power_cycle_port0(void)
 {
+    const struct s800x_regs *r = soc->s800x;
+
     if (s8003_port_on() && s8003_port_stop())
         return -1;
     s8003_port_off();
@@ -731,22 +836,21 @@ static int s8003_power_cycle_port0(void)
     if (wait32(rc_base + S8003_RC_PORT_CTL, S8003_RC_PORT_CTL_ENABLE, 0, 250000, "port off"))
         return -1;
 
-    write32(rc_base + S8003_RC_NVME_MODE0, 1);
+    write32(rc_base + S8003_RC_NVME_MODE0, r->nvme_mode0_val);
     udelay(150);
-    write32(rc_base + S8003_RC_NVME_MODE1, 1);
+    write32(rc_base + r->nvme_mode1, 1);
 
-    clear32(rc_base + S8003_RC_PORT_REFCLK, BIT(0));
-    set32(rc_base + S8003_RC_PORT_PWR, S8003_RC_PORT_PWR_ON | S8003_RC_PORT_PWR_NOGATE);
-    if (wait32(rc_base + S8003_RC_STAT, S8003_RC_STAT_PORT, S8003_RC_STAT_PORT, 250000,
-               "port power"))
+    clear32(rc_base + r->port_refclk, BIT(0));
+    set32(rc_base + r->port_pwr, S8003_RC_PORT_PWR_ON | S8003_RC_PORT_PWR_NOGATE);
+    if (wait32(rc_base + r->stat, S8003_RC_STAT_PORT, S8003_RC_STAT_PORT, 250000, "port power"))
         return -1;
     udelay(100);
     set32(rc_base + S8003_RC_PORT_CTL, S8003_RC_PORT_CTL_ENABLE);
-    if (wait32(rc_base + S8003_RC_PORT_READY, BIT(0), BIT(0), 250000, "port ready"))
+    if (wait32(rc_base + r->port_ready, BIT(0), BIT(0), 250000, "port ready"))
         return -1;
     clear32(rc_base + S8003_RC_PORT_CTL, S8003_RC_PORT_CTL_RESET);
-    set32(rc_base + S8003_RC_PORT_REFCLK, BIT(0));
-    read32(rc_base + S8003_RC_PORT_REFCLK);
+    set32(rc_base + r->port_refclk, BIT(0));
+    read32(rc_base + r->port_refclk);
     udelay(100);
     return s8003_port_stop();
 }
@@ -797,7 +901,7 @@ static int s8003_start_link(void)
     clear32(root + cap + 0x10, 0x3 | 0x10 | 0x20); /* LNKCTL: ASPM, LD, RL */
     mask32(root + cap + 0x30, 0xf | 0x10, speed);  /* LNKCTL2: TLS, ENTER_COMP */
     apply_tunables(root, soc->config_tunables.regs, soc->config_tunables.count);
-    apply_tunables(port_base, s8003_port_tunables, ARRAY_SIZE(s8003_port_tunables));
+    apply_tunables(port_base, soc->port_tunables.regs, soc->port_tunables.count);
     write32(port_base + PORT_IRQMASK, PORT_IRQMASK_PRE_LINK);
     write32(port_base + PORT_IRQSTAT, PORT_IRQSTAT_PRE_LINK);
     set32(port_base + PORT_ENABLE, PORT_ENABLE_APPLE);
@@ -993,6 +1097,7 @@ static const struct apcie_soc apcie_socs[] = {
         .setup_link = t8010_setup_link,
         .reg_rc = APCIE_REG_RC,
         .reg_phy = APCIE_REG_PHY,
+        .reg_phy_ip = APCIE_REG_PHY_IP,
         /* t8010_setup_link programs lane 0 through the phy-ip window */
         .has_phy_ip = true,
         .l1ss_ctl1 = 0x40550000,
@@ -1014,8 +1119,31 @@ static const struct apcie_soc apcie_socs[] = {
         .gpio_mask = 0x27f,
         .gpio_value = 0x202,
         .has_phy_ip = true,
+        .reg_phy_ip = APCIE_REG_PHY_IP,
         .phy_tunables = TUNABLES(s8003_phy_tunables),
         .config_tunables = TUNABLES(s8003_config_tunables),
+        .s800x = &s8003_regs,
+        .rc_common_tunables = TUNABLES(s8003_rc_common_tunables),
+        .port_tunables = TUNABLES(s8003_port_tunables),
+    },
+    {
+        .compatible = "apcie,s8001",
+        .setup_common = s8003_setup_common,
+        .setup_link = s8003_setup_link,
+        .reg_rc = S8001_APCIE_REG_RC,
+        .reg_phy = S8001_APCIE_REG_PHY,
+        .reg_phy_ip = S8001_APCIE_REG_PHY_IP,
+        .l1ss_ctl1 = 0x40440000, /* j128 s3e pci-l1pm-control without its enable bits */
+        .nvmmu_init_busy = NVMMU_TCB_CTRL_INIT,
+        .nvmmu_inv_fifo = true,
+        .gpio_mask = 0x27f,
+        .gpio_value = 0x202,
+        .has_phy_ip = true,
+        .phy_tunables = TUNABLES(s8001_phy_tunables),
+        .config_tunables = TUNABLES(s8001_config_tunables),
+        .s800x = &s8001_regs,
+        .rc_common_tunables = TUNABLES(s8001_rc_common_tunables),
+        .port_tunables = TUNABLES(s8001_port_tunables),
     },
     {
         .compatible = "apcie,s8000",
@@ -1030,6 +1158,9 @@ static const struct apcie_soc apcie_socs[] = {
         .gpio_value = 0x202,
         .phy_tunables = TUNABLES(s8000_phy_tunables),
         .config_tunables = TUNABLES(s8000_config_tunables),
+        .s800x = &s8003_regs,
+        .rc_common_tunables = TUNABLES(s8003_rc_common_tunables),
+        .port_tunables = TUNABLES(s8003_port_tunables),
     },
 };
 

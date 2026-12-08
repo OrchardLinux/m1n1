@@ -356,6 +356,7 @@ static bool main_storage_start(void)
         if (apcie_node >= 0 && (adt_is_compatible(adt, apcie_node, "apcie,t8011") ||
                                 adt_is_compatible(adt, apcie_node, "apcie,t8010") ||
                                 adt_is_compatible(adt, apcie_node, "apcie,s8003") ||
+                                adt_is_compatible(adt, apcie_node, "apcie,s8001") ||
                                 adt_is_compatible(adt, apcie_node, "apcie,s8000"))) {
             storage_type = STORAGE_TYPE_APCIE;
             return apcie_nvme_init();
