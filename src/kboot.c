@@ -897,6 +897,22 @@ static int dt_set_bluetooth(void)
     if (ret)
         return ret;
 
+    /*
+     * The A10 iPhones have no mac-address-bluetooth0 in /chosen: the address
+     * is in the Bluetooth node itself, most significant byte first.
+     */
+    uint8_t addr[6];
+    if (!fdt_getprop(dt, node, "local-bd-address", NULL) &&
+        ADT_GETPROP_ARRAY(adt, anode, "local-mac-address", addr) >= 0) {
+        for (size_t i = 0; i < sizeof(addr) / 2; i++) {
+            uint8_t tmp = addr[i];
+            addr[i] = addr[sizeof(addr) - i - 1];
+            addr[sizeof(addr) - i - 1] = tmp;
+        }
+        if (fdt_setprop(dt, node, "local-bd-address", addr, sizeof(addr)))
+            bail("FDT: couldn't set local-bd-address\n");
+    }
+
     return 0;
 }
 
