@@ -28,8 +28,20 @@
 
 static u64 wdt_base = 0;
 
+/* Armed by m1n1 for its own start-up: on until the host talks to the proxy */
 #ifdef A32_EARLY_WDT_SECS
 static bool wdt_early_armed = true;
+static u32 wdt_early_secs = A32_EARLY_WDT_SECS;
+#else
+static bool wdt_early_armed = false;
+static u32 wdt_early_secs = 0;
+#endif
+
+/* The window the next stage gets at the hand-over; 0 disarms */
+#ifdef A32_WDT_LINUX_SECS
+static u32 wdt_next_stage_secs = A32_WDT_LINUX_SECS;
+#else
+static u32 wdt_next_stage_secs = 0;
 #endif
 
 static u64 wdt_regs(void)
@@ -69,14 +81,12 @@ void wdt_disable(void)
     }
 
     printf("WDT registers @ 0x%lx\n", wdt_base);
-#ifdef A32_EARLY_WDT_SECS
     if (wdt_early_armed) {
         /* Ours, armed at entry: it stays on until the host talks to the proxy */
-        printf("WDT left armed (%d s from entry, now 0x%x ticks)\n", A32_EARLY_WDT_SECS,
+        printf("WDT left armed (%d s from entry, now 0x%x ticks)\n", wdt_early_secs,
                read32(wdt_base + WDT_CUR_TIME));
         return;
     }
-#endif
     write32(wdt_base + WDT_CTRL, 0);
     printf("WDT disabled\n");
 }
@@ -90,13 +100,11 @@ void wdt_proxy_waiting(void)
 
 static void wdt_usb_extend(void)
 {
-#ifdef A32_EARLY_WDT_SECS
     u64 base = wdt_regs();
 
     /* No printf here: runs from USB EP0 callbacks where fbcon output breaks timing */
     if (wdt_early_armed && base)
         wdt_arm(base, WDT_USB_DEBUG_SECS * WDT_TICKS_PER_SEC);
-#endif
 }
 
 void wdt_usb_enumerated(void)
@@ -125,13 +133,11 @@ void wdt_proxy_connected(void)
         return;
     seen = true;
     a32_crumb_stage(CRUMB_PROXY_HOST);
-#ifdef A32_EARLY_WDT_SECS
     if (wdt_early_armed) {
         write32(wdt_regs() + WDT_CTRL, 0);
         wdt_early_armed = false;
         printf("WDT disarmed: proxy host connected\n");
     }
-#endif
 }
 
 /* Called by next_stage_enter with the MMU off, right before the jump */
@@ -142,15 +148,13 @@ void wdt_handover(void)
     a32_crumb_stage(CRUMB_HANDOVER);
     if (!base)
         return;
-#if defined(A32_WDT_LINUX_SECS) && A32_WDT_LINUX_SECS > 0
-    /* The next stage gets a fresh window; it must disarm (CTRL = 0) or be reset */
-    wdt_arm(base, (u32)A32_WDT_LINUX_SECS * WDT_TICKS_PER_SEC);
-#else
-    write32(base + WDT_CTRL, 0);
-#endif
-#ifdef A32_EARLY_WDT_SECS
+    if (wdt_next_stage_secs) {
+        /* The next stage gets a fresh window; it must disarm (CTRL = 0) or be reset */
+        wdt_arm(base, wdt_next_stage_secs * WDT_TICKS_PER_SEC);
+    } else {
+        write32(base + WDT_CTRL, 0);
+    }
     wdt_early_armed = false;
-#endif
 }
 
 void wdt_reboot(void)
