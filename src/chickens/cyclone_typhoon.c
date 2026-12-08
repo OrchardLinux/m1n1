@@ -15,7 +15,7 @@ static void init_common_cyclone_typhoon(void)
     /* Not sure on what's happening here... did the meaning of this bit
        change at some point? Original name: ARM64_REG_HID1_rccDisStallInactiveIexCtl */
     reg_set(SYS_IMP_APL_HID1, HID1_DIS_SPEC_MDSB_INVL_ROB_FLUSH);
-    reg_set(SYS_IMP_APL_HID3, HID3_DIS_XMON_SNP_EVICT_TRIGGER_L2_STARAVTION_MODE);
+    reg_set(SYS_IMP_APL_HID3, HID3_DIS_XMON_SNP_EVICT_TRIGGER_L2_STARVATION_MODE);
 
     reg_clr(SYS_IMP_APL_HID5, HID5_DIS_HWP_LD | HID5_DIS_HWP_ST);
 
