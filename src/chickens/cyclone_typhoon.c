@@ -23,11 +23,24 @@ static void init_common_cyclone_typhoon(void)
     reg_set(SYS_IMP_APL_HID8, HID8_DATA_SET_ID0_VALUE(0xf) | HID8_DATA_SET_ID1_VALUE(0xf));
 }
 
+static void init_common_typhoon(void)
+{
+    /*
+     * Keep the NEON/FP unit's L3 clock forced on. Without it, a J81 (A8X)
+     * freezes silently under NEON/FP-heavy loads such as Firefox
+     * (OrchardLinux/orchard#581); the bit was found by bisection on a J81.
+     * This is not an iOS default: XNU sets this bit only through its
+     * cpus_defeatures debug boot option. A8 has the same Typhoon core.
+     */
+    reg_set(SYS_IMP_APL_HID1, HID1_FORCE_NEX_L3_CLK_ON);
+}
+
 void init_t7000_typhoon(int rev)
 {
     UNUSED(rev);
 
     init_common_cyclone_typhoon();
+    init_common_typhoon();
 }
 
 void init_t7001_typhoon(int rev)
@@ -35,12 +48,10 @@ void init_t7001_typhoon(int rev)
     UNUSED(rev);
 
     init_common_cyclone_typhoon();
+    init_common_typhoon();
 
     // Change memcache data ID from 0 to 15
     reg_set(SYS_IMP_APL_HID8, HID8_DATA_SET_ID2_VALUE(0xf));
-
-    // Prevent silent core lockups under NEON/FP workloads (e.g. Firefox) on A8X
-    reg_set(SYS_IMP_APL_HID1, HID1_FORCE_NEX_L3_CLK_ON);
 }
 
 void init_s5l8960x_cyclone(int rev)
