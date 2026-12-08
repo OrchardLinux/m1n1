@@ -38,6 +38,9 @@ void init_t7001_typhoon(int rev)
 
     // Change memcache data ID from 0 to 15
     reg_set(SYS_IMP_APL_HID8, HID8_DATA_SET_ID2_VALUE(0xf));
+
+    // Prevent silent core lockups under NEON/FP workloads (e.g. Firefox) on A8X
+    reg_set(SYS_IMP_APL_HID1, HID1_FORCE_NEX_L3_CLK_ON);
 }
 
 void init_s5l8960x_cyclone(int rev)
