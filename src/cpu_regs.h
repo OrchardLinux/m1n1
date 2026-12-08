@@ -155,7 +155,7 @@
 #define HID3_DIS_COLOR_OPT                                 BIT(2)
 #define HID3_DISABLE_DC_ZVA_CMD_ONLY                       BIT(25)
 #define HID3_DISABLE_ARBITER_FIX_BIF_CRD                   BIT(44)
-#define HID3_DIS_XMON_SNP_EVICT_TRIGGER_L2_STARAVTION_MODE BIT(50)
+#define HID3_DIS_XMON_SNP_EVICT_TRIGGER_L2_STARVATION_MODE BIT(54)
 #define HID3_DEV_PCIE_THROTTLE_LIMIT_MASK                  GENMASK(62, 57)
 #define HID3_DEV_PCIE_THROTTLE_LIMIT(x)                    ((ULONG(x)) << 57)
 #define HID3_DEV_PCIE_THROTTLE_ENABLE                      BIT(63)
