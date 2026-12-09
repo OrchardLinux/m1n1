@@ -980,13 +980,22 @@ static int dt_set_als(void)
 }
 
 /*
- * The D2355 Lightning charger (A9X iPad Pro 9.7-inch and A10X iPad Pro 2)
- * scales its input-current limit by the unit's calibration in the ADT's
- * /charger node. Copy the table into the charger's node.
+ * The D2355 Lightning charger (A9X iPad Pro 9.7-inch and A10X iPad Pro 2) and
+ * the D2231 (A9X iPad Pro 12.9-inch) scale their input-current limit by the
+ * unit's calibration in the ADT's /charger node. Copy the table into the
+ * charger's node.
  */
+static const char *const charger_compatibles[] = {
+    "apple,d2355-tristar-charger",
+    "apple,d2231-tristar-charger",
+};
+
 static int dt_set_charger_calibration(void)
 {
-    int node = fdt_node_offset_by_compatible(dt, -1, "apple,d2355-tristar-charger");
+    int node = -1;
+
+    for (size_t i = 0; node < 0 && i < ARRAY_SIZE(charger_compatibles); i++)
+        node = fdt_node_offset_by_compatible(dt, -1, charger_compatibles[i]);
     if (node < 0)
         return 0;
 
