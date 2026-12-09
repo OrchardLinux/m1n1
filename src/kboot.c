@@ -1016,6 +1016,63 @@ static int dt_set_charger_calibration(void)
 }
 
 /*
+ * The battery's charge-voltage limit. The ADT's gas-gauge node (below a UART
+ * of arm-io, e.g. arm-io/uart5/gas-gauge) has vac-levels: 16-bit pairs of a
+ * charge-voltage limit in mV and the cycle count up to which it applies,
+ * newest first (4350 mV up to 99 cycles, ... 4240 mV beyond on the A10X iPad
+ * Pro; a single 4350 mV stage on the A9X one). The highest stage is the
+ * pack's design maximum; give it to every simple-battery node, whose
+ * chargers and gauges read voltage-max-design-microvolt.
+ */
+static u32 adt_get_battery_vmax_mv(void)
+{
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    if (arm_io < 0)
+        return 0;
+
+    int bus = arm_io;
+    ADT_FOREACH_CHILD(adt, bus)
+    {
+        int anode = adt_subnode_offset(adt, bus, "gas-gauge");
+        if (anode < 0)
+            continue;
+
+        u32 len;
+        const u16 *levels = adt_getprop(adt, anode, "vac-levels", &len);
+        if (!levels || len < 4)
+            return 0;
+
+        u32 vmax = 0;
+        for (u32 i = 0; i + 1 < len / 2; i += 2)
+            if (levels[i] > vmax)
+                vmax = levels[i];
+        if (vmax < 3800 || vmax > 4600) {
+            printf("ADT: battery vac-levels out of range (%u mV)\n", vmax);
+            return 0;
+        }
+        return vmax;
+    }
+    return 0;
+}
+
+static int dt_set_battery_vmax(void)
+{
+    int node = fdt_node_offset_by_compatible(dt, -1, "simple-battery");
+    if (node < 0)
+        return 0;
+
+    u32 vmax = adt_get_battery_vmax_mv();
+    if (!vmax)
+        return 0;
+
+    for (; node >= 0; node = fdt_node_offset_by_compatible(dt, node, "simple-battery"))
+        if (fdt_setprop_u32(dt, node, "voltage-max-design-microvolt", vmax * 1000) < 0)
+            bail("FDT: failed to set voltage-max-design-microvolt\n");
+    printf("FDT: battery voltage maximum %u mV\n", vmax);
+    return 0;
+}
+
+/*
  * The A9's AOP firmware also takes the AOP target number and the chip's ID and
  * revision in its boot arguments, and each motion sensor's factory
  * calibration, which iBoot resolves from syscfg into the sensor's node below
@@ -3533,6 +3590,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_als())
         return -1;
     if (dt_set_charger_calibration())
+        return -1;
+    if (dt_set_battery_vmax())
         return -1;
     if (dt_set_aop())
         return -1;
