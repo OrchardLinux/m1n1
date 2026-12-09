@@ -86,10 +86,20 @@ const ENTRIES_DIR: &str = "/loader/entries";
 const MAX_ENTRIES: usize = 64;
 const MAX_ENTRY_FILE: u64 = 64 * 1024;
 const LOADER_CONF: &str = "/loader/loader.conf";
+/// `/chosen` records the exact selected entry path. FAT long names fit well
+/// below this, and a larger path is refused instead of publishing a partial
+/// receipt.
+const MAX_BOOT_EVIDENCE_PATH_BYTES: usize = 512;
+/// `COMMAND_LINE_SIZE` is 1024 on the 32-bit ARM kernels. Leave one byte for
+/// the terminating NUL so the recorded BLS options are exactly what Linux can
+/// receive.
+const MAX_ARM_COMMAND_LINE_BYTES: usize = 1023;
 
 pub struct Entry {
     /// File name without `.conf` and without a boot counter.
     pub id: String,
+    /// Exact absolute path of the entry file, including any boot counter.
+    pub path: String,
     /// Keys in file order; repeated keys appear repeatedly.
     pub keys: Vec<(String, String)>,
     /// Why the entry can't boot; empty if it can.
@@ -149,6 +159,7 @@ pub fn parse_entry(id: &str, text: &str) -> Entry {
     }
     Entry {
         id: id.to_string(),
+        path: format!("{}/{}.conf", ENTRIES_DIR, id),
         keys,
         problems: Vec::new(),
     }
@@ -576,10 +587,15 @@ where
             })
         };
         let mut entry = match text {
-            Ok(text) => parse_entry(id, &text),
+            Ok(text) => {
+                let mut entry = parse_entry(id, &text);
+                entry.path = path.clone();
+                entry
+            }
             Err(problem) => {
                 entries.push(Entry {
                     id: id.to_string(),
+                    path,
                     keys: Vec::new(),
                     problems: vec![problem],
                 });
@@ -622,6 +638,8 @@ pub struct Loaded {
     pub devicetree: (*mut u8, usize),
     pub options: String,
     pub id: String,
+    /// Exact `/loader/entries/*.conf` path selected from the FAT directory.
+    pub entry_path: String,
 }
 
 pub const KERNEL_ALIGN: usize = 2 << 20;
@@ -746,6 +764,7 @@ where
             devicetree: (tree.as_mut_ptr(), size),
             options: entry.options(),
             id: entry.id.clone(),
+            entry_path: entry.path.clone(),
         })
     })
 }
@@ -786,6 +805,27 @@ fn check<IO: ReadWriteSeek>(
     policy: Policy,
 ) {
     let mut problems = Vec::new();
+    if policy == Policy::Arm {
+        if entry.path.as_bytes().len() > MAX_BOOT_EVIDENCE_PATH_BYTES {
+            problems.push(format!(
+                "entry path is longer than {} bytes",
+                MAX_BOOT_EVIDENCE_PATH_BYTES
+            ));
+        }
+        if entry.path.contains('\0') {
+            problems.push("entry path contains NUL".to_string());
+        }
+    }
+    let options = entry.options();
+    if options.contains('\0') {
+        problems.push("options contain NUL".to_string());
+    }
+    if policy == Policy::Arm && options.as_bytes().len() > MAX_ARM_COMMAND_LINE_BYTES {
+        problems.push(format!(
+            "options are longer than {} bytes",
+            MAX_ARM_COMMAND_LINE_BYTES
+        ));
+    }
     for key in ["devicetree-overlay", "efi", "uki"] {
         if entry.get(key).is_some() {
             problems.push(format!("{} is not supported", key));
@@ -982,7 +1022,7 @@ struct ChosenProperty {
     value: *mut c_char,
 }
 
-const BOOT_EVIDENCE_COUNT: usize = 5;
+const BOOT_EVIDENCE_COUNT: usize = 7;
 // Stable /chosen string properties for the installed-boot receipt. Counts and
 // sizes use unsigned decimal text; the BLS ID is its entry file stem.
 const BOOT_EVIDENCE_NAMES: [&[u8]; BOOT_EVIDENCE_COUNT] = [
@@ -991,27 +1031,57 @@ const BOOT_EVIDENCE_NAMES: [&[u8]; BOOT_EVIDENCE_COUNT] = [
     b"orchard,m1n1-linux-bytes\0",
     b"orchard,m1n1-initrd-bytes\0",
     b"orchard,m1n1-devicetree-bytes\0",
+    b"orchard,m1n1-bls-entry-path\0",
+    b"orchard,m1n1-kernel-command-line\0",
 ];
 
-fn c_string(mut value: String) -> *mut c_char {
-    value.retain(|c| c != '\0');
-    let mut bytes = value.into_bytes();
+fn c_string(value: &str) -> *mut c_char {
+    let mut bytes = value.as_bytes().to_vec();
     bytes.push(0);
     bytes.leak().as_mut_ptr() as *mut c_char
 }
 
-fn boot_evidence(loaded: &Loaded, map_runs: u32) -> [ChosenProperty; BOOT_EVIDENCE_COUNT] {
+fn boot_evidence(
+    loaded: &Loaded,
+    map_runs: u32,
+    arm: bool,
+) -> Result<[ChosenProperty; BOOT_EVIDENCE_COUNT], String> {
+    if loaded.options.contains('\0')
+        || (arm && (loaded.id.contains('\0') || loaded.entry_path.contains('\0')))
+    {
+        return Err("installed-boot evidence contains NUL".to_string());
+    }
+    if arm && loaded.id.as_bytes().len() > MAX_BOOT_EVIDENCE_PATH_BYTES {
+        return Err(format!(
+            "installed-boot entry ID is longer than {} bytes",
+            MAX_BOOT_EVIDENCE_PATH_BYTES
+        ));
+    }
+    if arm && loaded.entry_path.as_bytes().len() > MAX_BOOT_EVIDENCE_PATH_BYTES {
+        return Err(format!(
+            "installed-boot entry path is longer than {} bytes",
+            MAX_BOOT_EVIDENCE_PATH_BYTES
+        ));
+    }
+    if arm && loaded.options.as_bytes().len() > MAX_ARM_COMMAND_LINE_BYTES {
+        return Err(format!(
+            "installed-boot command line is longer than {} bytes",
+            MAX_ARM_COMMAND_LINE_BYTES
+        ));
+    }
     let values = [
         loaded.id.clone(),
         map_runs.to_string(),
         loaded.linux.1.to_string(),
         loaded.initrd.1.to_string(),
         loaded.devicetree.1.to_string(),
+        loaded.entry_path.clone(),
+        loaded.options.clone(),
     ];
-    core::array::from_fn(|i| ChosenProperty {
+    Ok(core::array::from_fn(|i| ChosenProperty {
         name: BOOT_EVIDENCE_NAMES[i].as_ptr() as *const c_char,
-        value: c_string(values[i].clone()),
-    })
+        value: c_string(&values[i]),
+    }))
 }
 
 #[repr(C)]
@@ -1075,9 +1145,14 @@ pub unsafe extern "C" fn rust_boot_entry_load(
                 "bls: loaded {}: linux {} bytes, initrd {} bytes, devicetree {} bytes",
                 loaded.id, loaded.linux.1, loaded.initrd.1, loaded.devicetree.1
             );
-            let evidence = boot_evidence(&loaded, map_runs);
+            let evidence = match boot_evidence(&loaded, map_runs, BUILD_POLICY == Policy::Arm) {
+                Ok(evidence) => evidence,
+                Err(problem) => {
+                    println!("bls: {}", problem);
+                    return -1;
+                }
+            };
             let mut options = loaded.options.into_bytes();
-            options.retain(|&b| b != 0);
             options.push(0);
             unsafe {
                 *files = BootFiles {
@@ -1121,10 +1196,12 @@ mod tests {
             linux: (core::ptr::null_mut(), 7_654_321),
             initrd: (core::ptr::null_mut(), 123_456),
             devicetree: (core::ptr::null_mut(), 45_678),
-            options: String::new(),
-            id: "orchard-armv7\0entry".to_string(),
+            options: format!("root=PARTUUID={} rw quiet", ROOT),
+            id: "orchard-armv7".to_string(),
+            entry_path: "/loader/entries/orchard-armv7+3-1.conf".to_string(),
         };
-        let properties = boot_evidence(&loaded, 265);
+        let properties = boot_evidence(&loaded, 265, true).unwrap();
+        let command_line = format!("root=PARTUUID={} rw quiet", ROOT);
         let actual: Vec<(String, String)> = properties
             .iter()
             .map(|property| unsafe {
@@ -1138,14 +1215,62 @@ mod tests {
         assert_eq!(
             actual,
             [
-                ("orchard,m1n1-bls-entry", "orchard-armv7entry"),
+                ("orchard,m1n1-bls-entry", "orchard-armv7"),
                 ("orchard,m1n1-sftl-map-runs", "265"),
                 ("orchard,m1n1-linux-bytes", "7654321"),
                 ("orchard,m1n1-initrd-bytes", "123456"),
                 ("orchard,m1n1-devicetree-bytes", "45678"),
+                (
+                    "orchard,m1n1-bls-entry-path",
+                    "/loader/entries/orchard-armv7+3-1.conf",
+                ),
+                ("orchard,m1n1-kernel-command-line", command_line.as_str(),),
             ]
             .map(|(name, value)| (name.to_string(), value.to_string()))
         );
+    }
+
+    #[test]
+    fn boot_evidence_rejects_nul_and_obeys_arm_bounds() {
+        let mut loaded = Loaded {
+            linux: (core::ptr::null_mut(), 1),
+            initrd: (core::ptr::null_mut(), 2),
+            devicetree: (core::ptr::null_mut(), 3),
+            options: "x".repeat(MAX_ARM_COMMAND_LINE_BYTES),
+            id: "entry".to_string(),
+            entry_path: "p".repeat(MAX_BOOT_EVIDENCE_PATH_BYTES),
+        };
+        assert!(boot_evidence(&loaded, 1, true).is_ok());
+
+        loaded.options.push('x');
+        assert_eq!(
+            boot_evidence(&loaded, 1, true).err().as_deref(),
+            Some("installed-boot command line is longer than 1023 bytes")
+        );
+        assert!(boot_evidence(&loaded, 1, false).is_ok());
+        loaded.options = "ok\0hidden".to_string();
+        assert_eq!(
+            boot_evidence(&loaded, 1, true).err().as_deref(),
+            Some("installed-boot evidence contains NUL")
+        );
+        assert_eq!(
+            boot_evidence(&loaded, 1, false).err().as_deref(),
+            Some("installed-boot evidence contains NUL")
+        );
+        loaded.options = "ok".to_string();
+        loaded.entry_path.push('p');
+        assert_eq!(
+            boot_evidence(&loaded, 1, true).err().as_deref(),
+            Some("installed-boot entry path is longer than 512 bytes")
+        );
+        assert!(boot_evidence(&loaded, 1, false).is_ok());
+        loaded.entry_path = "path".to_string();
+        loaded.id = "i".repeat(MAX_BOOT_EVIDENCE_PATH_BYTES + 1);
+        assert_eq!(
+            boot_evidence(&loaded, 1, true).err().as_deref(),
+            Some("installed-boot entry ID is longer than 512 bytes")
+        );
+        assert!(boot_evidence(&loaded, 1, false).is_ok());
     }
 
     #[derive(Clone)]
@@ -1474,7 +1599,7 @@ mod tests {
             "initrd /tok/6.18.2-orchard/initrd\ninitrd /tok/6.18.2-orchard/extra\n",
         );
         let files: Vec<(&str, &[u8])> = vec![
-            ("/loader/entries/a.conf", a.as_bytes()),
+            ("/loader/entries/a+3-1.conf", a.as_bytes()),
             ("/loader/entries/bad.conf", b"title Bad\n"),
             ("/tok/6.18.2-orchard/linux", &img),
             ("/tok/6.18.2-orchard/initrd", b"070701"),
@@ -1515,6 +1640,7 @@ mod tests {
         assert_eq!(bytes(loaded.initrd), b"070701XYZ");
         assert_eq!(bytes(loaded.devicetree), DTB);
         assert_eq!(loaded.options, format!("root=PARTUUID={} rw quiet", ROOT));
+        assert_eq!(loaded.entry_path, "/loader/entries/a+3-1.conf");
         assert_eq!(allocs[0], (4096, KERNEL_ALIGN));
 
         let open = |lba, blocks| open_mem(&d, lba, blocks);
@@ -1757,6 +1883,17 @@ mod tests {
         let bad_architecture = entry("aa64", "/arm/zImage", "/arm/t8010-p105.dtb");
         let bad_magic = entry("arm", "/arm/Image", "/arm/t8010-p105.dtb");
         let bad_dtb = entry("arm", "/arm/zImage", "/arm/t8010-p104.dtb");
+        let too_long = format!(
+            "title Test\narchitecture arm\nlinux /arm/zImage\n\
+             devicetree /arm/t8010-p105.dtb\noptions root=PARTUUID={} {}\n",
+            ROOT,
+            "x".repeat(MAX_ARM_COMMAND_LINE_BYTES)
+        );
+        let nul_options = format!(
+            "title Test\narchitecture arm\nlinux /arm/zImage\n\
+             devicetree /arm/t8010-p105.dtb\noptions root=PARTUUID={} rw\0hidden\n",
+            ROOT
+        );
         let zimage = zimage();
         let image = vec![0u8; 128];
         let files: Vec<(&str, &[u8])> = vec![
@@ -1767,6 +1904,8 @@ mod tests {
             ),
             ("/loader/entries/bad-magic.conf", bad_magic.as_bytes()),
             ("/loader/entries/bad-dtb.conf", bad_dtb.as_bytes()),
+            ("/loader/entries/too-long.conf", too_long.as_bytes()),
+            ("/loader/entries/nul-options.conf", nul_options.as_bytes()),
             ("/arm/zImage", &zimage),
             ("/arm/Image", &image),
             ("/arm/t8010-p105.dtb", DTB),
@@ -1790,6 +1929,11 @@ mod tests {
             get("bad-dtb").problems,
             ["devicetree is not for this board (p105)"]
         );
+        assert_eq!(
+            get("too-long").problems,
+            ["options are longer than 1023 bytes"]
+        );
+        assert_eq!(get("nul-options").problems, ["options contain NUL"]);
 
         let aa64 = list_policy(&d, Wanted::Board("p105"), Policy::Aa64).unwrap();
         let under_aa64 = aa64
@@ -1822,6 +1966,31 @@ mod tests {
             good.problems,
             ["root=PARTUUID is not an ARM root partition on this disk"]
         );
+    }
+
+    #[test]
+    fn aa64_policy_accepts_entry_paths_beyond_arm_evidence_limit() {
+        let text = format!(
+            "title Test\narchitecture aa64\nlinux /arm/Image\n\
+             devicetree /arm/t8010-p105.dtb\noptions root=PARTUUID={} rw\n",
+            ROOT
+        );
+        let image = image();
+        let files: Vec<(&str, &[u8])> = vec![("/arm/Image", &image), ("/arm/t8010-p105.dtb", DTB)];
+        let d = disk(&files, false);
+        let fs =
+            FileSystem::new(open_mem(&d, BOOT_LBA, Some(BOOT_BLOCKS)), FsOptions::new()).unwrap();
+        let mut entry = parse_entry(&"\u{754c}".repeat(180), &text);
+        entry.path = format!("{}/{}.conf", ENTRIES_DIR, entry.id);
+        assert!(entry.id.as_bytes().len() > MAX_BOOT_EVIDENCE_PATH_BYTES);
+        check(
+            &mut entry,
+            &fs.root_dir(),
+            &[Uuid::parse_str(ROOT).unwrap()],
+            Wanted::Board("p105"),
+            Policy::Aa64,
+        );
+        assert!(entry.bootable(), "{:?}", entry.problems);
     }
 
     #[test]
