@@ -372,46 +372,68 @@ fn valid_path(path: &str) -> bool {
             .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
-/// Reads and checks every entry. `open(lba)` gives the disk from that block on;
-/// `devicetree` is the DTB this board needs.
+/// Reads and checks every entry. `open(lba, blocks)` gives the disk from that
+/// block on, bounded to `blocks` when it is `Some`; `devicetree` is the DTB
+/// this board needs.
 pub fn read_entries<IO, F>(open: F, devicetree: Wanted) -> Result<Listing, String>
 where
     IO: ReadWriteSeek,
     IO::Error: core::fmt::Debug,
-    F: Fn(u64) -> IO,
+    F: Fn(u64, Option<u64>) -> IO,
 {
     with_entries(open, devicetree, |_, listing| Ok(listing))
 }
 
-/// Type, identity and first 4 KiB block of every partition: from the GPT, or
-/// from the LwVM table Apple's 32-bit devices have in its place.
-fn disk_partitions<IO, F>(open: &F) -> Result<Vec<(Uuid, Uuid, u64)>, String>
+struct Partition {
+    kind: Uuid,
+    id: Uuid,
+    /// First 4 KiB block on the disk.
+    first: u64,
+    /// Partition length in 4 KiB blocks.
+    blocks: u64,
+}
+
+/// Type, identity, first 4 KiB block and length of every partition: from the
+/// GPT, or from the LwVM table Apple's 32-bit devices have in its place.
+fn disk_partitions<IO, F>(open: &F) -> Result<Vec<Partition>, String>
 where
     IO: ReadWriteSeek,
     IO::Error: core::fmt::Debug,
-    F: Fn(u64) -> IO,
+    F: Fn(u64, Option<u64>) -> IO,
 {
     let mut found = Vec::new();
-    if let Ok(mut table) = gpt::GPT::new(open(0)) {
+    if let Ok(mut table) = gpt::GPT::new(open(0, None)) {
         for i in 0..table.count().min(1024) {
             let part = table
                 .index(i)
                 .map_err(|_| "Partition table read error".to_string())?;
-            found.push((
-                part.get_type_guid(),
-                part.get_partition_guid(),
-                part.get_starting_lba(),
-            ));
+            let first = part.get_starting_lba();
+            let blocks = part
+                .get_ending_lba()
+                .checked_sub(first)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| "Partition table read error".to_string())?;
+            found.push(Partition {
+                kind: part.get_type_guid(),
+                id: part.get_partition_guid(),
+                first,
+                blocks,
+            });
         }
         return Ok(found);
     }
     // Only the 32-bit devices have LwVM disks
     #[cfg(any(target_arch = "arm", test))]
-    match lwvm::partitions(&mut open(0)) {
+    match lwvm::partitions(&mut open(0, None)) {
         Ok(Some(parts)) => {
             return Ok(parts
                 .into_iter()
-                .map(|p| (p.kind, p.id, p.first_block))
+                .map(|p| Partition {
+                    kind: p.kind,
+                    id: p.id,
+                    first: p.first_block,
+                    blocks: p.blocks,
+                })
                 .collect())
         }
         Ok(None) => {}
@@ -431,25 +453,25 @@ fn with_entries<IO, F, R>(
 where
     IO: ReadWriteSeek,
     IO::Error: core::fmt::Debug,
-    F: Fn(u64) -> IO,
+    F: Fn(u64, Option<u64>) -> IO,
 {
     let mut boot = None;
     let mut boots = 0;
     let mut roots = Vec::new();
-    for (kind, id, first) in disk_partitions(&open)? {
-        if kind == XBOOTLDR {
+    for part in disk_partitions(&open)? {
+        if part.kind == XBOOTLDR {
             boots += 1;
-            boot = Some(first);
-        } else if kind == ROOT_ARM64 {
-            roots.push(id);
+            boot = Some((part.first, part.blocks));
+        } else if part.kind == ROOT_ARM64 {
+            roots.push(part.id);
         }
         #[cfg(any(target_arch = "arm", test))]
-        if kind == ROOT_ARM || kind == LINUX_DATA {
-            roots.push(id);
+        if part.kind == ROOT_ARM || part.kind == LINUX_DATA {
+            roots.push(part.id);
         }
     }
     let boot = match (boots, boot) {
-        (1, Some(lba)) => lba,
+        (1, Some(partition)) => partition,
         _ => {
             return Err(format!(
                 "Expected exactly one XBOOTLDR boot partition, found {}",
@@ -459,7 +481,7 @@ where
     };
 
     let opts = FsOptions::new().update_accessed_date(false);
-    let fs = FileSystem::new(open(boot), opts)
+    let fs = FileSystem::new(open(boot.0, Some(boot.1)), opts)
         .map_err(|_| "Boot partition has no FAT file system".to_string())?;
     let root_dir = fs.root_dir();
     let (pattern, loader_problem) = match read_loader_conf(&root_dir) {
@@ -595,7 +617,7 @@ pub fn load_entry<IO, F, A>(
 where
     IO: ReadWriteSeek,
     IO::Error: core::fmt::Debug,
-    F: Fn(u64) -> IO,
+    F: Fn(u64, Option<u64>) -> IO,
     A: FnMut(usize, usize) -> *mut u8,
 {
     with_entries(open, devicetree, |dir, listing| {
@@ -876,6 +898,13 @@ unsafe fn wanted<'a>(devicetree: *const c_char) -> Wanted<'a> {
     }
 }
 
+fn open_main_storage(lba: u64, blocks: Option<u64>) -> storage::MainStorage {
+    match blocks {
+        Some(blocks) => storage::MainStorage::bounded(lba, blocks),
+        None => storage::MainStorage::new(lba),
+    }
+}
+
 /// Lists the boot entries of main storage, which the caller has initialised.
 /// `devicetree` may be NULL: then entries need a `*-BOARD.dtb` for this board. Returns the text of `render` (NUL-terminated,
 /// `*size` without the NUL) or NULL; free it with `rust_free_boot_entries`.
@@ -885,7 +914,7 @@ pub unsafe extern "C" fn rust_boot_entries(
     size: *mut c_size_t,
 ) -> *mut c_void {
     let devicetree = unsafe { wanted(devicetree) };
-    let listing = read_entries(storage::MainStorage::new, devicetree);
+    let listing = read_entries(open_main_storage, devicetree);
     log(&listing);
     let mut text = render(&listing).into_bytes();
     let len = text.len();
@@ -943,7 +972,7 @@ pub unsafe extern "C" fn rust_boot_entry_load(
     };
     let paint: Option<&mut dyn FnMut(Result<(&[u8], u32, u32), String>)> =
         if splash { Some(&mut paint) } else { None };
-    match load_entry(storage::MainStorage::new, id, devicetree, alloc, paint) {
+    match load_entry(open_main_storage, id, devicetree, alloc, paint) {
         Err(error) => {
             println!("bls: {}", error);
             -1
@@ -995,6 +1024,7 @@ mod tests {
     struct Mem {
         disk: Rc<RefCell<Vec<u8>>>,
         base: u64,
+        limit: Option<u64>,
         pos: u64,
     }
 
@@ -1003,6 +1033,13 @@ mod tests {
     }
     impl fatfs::Read for Mem {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let end = self
+                .pos
+                .checked_add(u64::try_from(buf.len()).map_err(|_| ())?)
+                .ok_or(())?;
+            if self.limit.map_or(false, |limit| end > limit) {
+                return Err(());
+            }
             let disk = self.disk.borrow();
             let at = (self.base + self.pos) as usize;
             let n = buf.len().min(disk.len().saturating_sub(at));
@@ -1013,6 +1050,13 @@ mod tests {
     }
     impl fatfs::Write for Mem {
         fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            let end = self
+                .pos
+                .checked_add(u64::try_from(buf.len()).map_err(|_| ())?)
+                .ok_or(())?;
+            if self.limit.map_or(false, |limit| end > limit) {
+                return Err(());
+            }
             let mut disk = self.disk.borrow_mut();
             let at = (self.base + self.pos) as usize;
             let n = buf.len().min(disk.len().saturating_sub(at));
@@ -1026,12 +1070,25 @@ mod tests {
     }
     impl fatfs::Seek for Mem {
         fn seek(&mut self, from: SeekFrom) -> Result<u64, ()> {
-            self.pos = match from {
+            let pos = match from {
                 SeekFrom::Start(n) => n,
                 SeekFrom::Current(n) => self.pos.checked_add_signed(n).ok_or(())?,
-                SeekFrom::End(_) => return Err(()),
+                SeekFrom::End(n) => self.limit.ok_or(())?.checked_add_signed(n).ok_or(())?,
             };
+            if self.limit.map_or(false, |limit| pos > limit) {
+                return Err(());
+            }
+            self.pos = pos;
             Ok(self.pos)
+        }
+    }
+
+    fn open_mem(disk: &Rc<RefCell<Vec<u8>>>, lba: u64, blocks: Option<u64>) -> Mem {
+        Mem {
+            disk: disk.clone(),
+            base: lba * BLOCK,
+            limit: blocks.map(|blocks| blocks.checked_mul(BLOCK).unwrap_or(0)),
+            pos: 0,
         }
     }
 
@@ -1078,6 +1135,7 @@ mod tests {
         let part = Mem {
             disk: disk.clone(),
             base: BOOT_LBA * BLOCK,
+            limit: Some(BOOT_BLOCKS * BLOCK),
             pos: 0,
         };
         {
@@ -1107,14 +1165,7 @@ mod tests {
     }
 
     fn list(disk: &Rc<RefCell<Vec<u8>>>, dt: Wanted) -> Result<Listing, String> {
-        read_entries(
-            |lba| Mem {
-                disk: disk.clone(),
-                base: lba * BLOCK,
-                pos: 0,
-            },
-            dt,
-        )
+        read_entries(|lba, blocks| open_mem(disk, lba, blocks), dt)
     }
 
     fn image() -> Vec<u8> {
@@ -1295,11 +1346,7 @@ mod tests {
             allocs.push((size, align));
             block[at..].as_mut_ptr()
         };
-        let open = |lba| Mem {
-            disk: d.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&d, lba, blocks);
         let mut painted = Vec::new();
         let mut paint = |s: Result<(&[u8], u32, u32), String>| {
             let (p, w, h) = s.unwrap();
@@ -1323,11 +1370,7 @@ mod tests {
         assert_eq!(loaded.options, format!("root=PARTUUID={} rw quiet", ROOT));
         assert_eq!(allocs[0], (4096, KERNEL_ALIGN));
 
-        let open = |lba| Mem {
-            disk: d.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&d, lba, blocks);
         let err = load_entry(
             open,
             Some("bad"),
@@ -1342,11 +1385,7 @@ mod tests {
             "{}",
             err
         );
-        let open = |lba| Mem {
-            disk: d.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&d, lba, blocks);
         let err = load_entry(
             open,
             Some("nope"),
@@ -1461,11 +1500,7 @@ mod tests {
             files
         };
         let d = disk(&files, false);
-        let open = |lba| Mem {
-            disk: d.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&d, lba, blocks);
         let err = load_entry(open, None, Wanted::Any, |_, _| core::ptr::null_mut(), None)
             .err()
             .unwrap();
@@ -1475,11 +1510,7 @@ mod tests {
             err
         );
         let d = disk(&base, false);
-        let open = |lba| Mem {
-            disk: d.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&d, lba, blocks);
         let alloc = |size: usize, align: usize| {
             let block = vec![0u8; size + align].leak();
             let at = block.as_ptr().align_offset(align);
@@ -1488,11 +1519,7 @@ mod tests {
         let loaded = load_entry(open, None, Wanted::Any, alloc, None).unwrap();
         assert_eq!(loaded.id, "a-1111-6.18.2");
         let empty = disk(&[], false);
-        let open = |lba| Mem {
-            disk: empty.clone(),
-            base: lba * BLOCK,
-            pos: 0,
-        };
+        let open = |lba, blocks| open_mem(&empty, lba, blocks);
         let err = load_entry(open, None, Wanted::Any, |_, _| core::ptr::null_mut(), None)
             .err()
             .unwrap();
@@ -1501,7 +1528,11 @@ mod tests {
 
     /// The same disk partitioned the way iOS does on the 32-bit devices: no
     /// GPT, an LwVM header naming the boot partition and a Linux root.
-    fn lwvm_disk(files: &[(&str, &[u8])], scattered: bool) -> Rc<RefCell<Vec<u8>>> {
+    fn lwvm_disk(
+        files: &[(&str, &[u8])],
+        scattered: bool,
+        boot_blocks: u64,
+    ) -> Rc<RefCell<Vec<u8>>> {
         let d = disk(files, false);
         {
             let mut raw = d.borrow_mut();
@@ -1526,10 +1557,10 @@ mod tests {
                 0,
                 XBOOTLDR,
                 uuid!("11111111-2222-4333-8444-555555555555"),
-                BOOT_BLOCKS,
+                boot_blocks,
             );
             part(1, LINUX_DATA, Uuid::parse_str(ROOT).unwrap(), 16);
-            let boot_chunks = (BOOT_BLOCKS / 16) as usize;
+            let boot_chunks = boot_blocks.div_ceil(16) as usize;
             for i in 0..1024usize {
                 let entry: u16 = if i >= 1 && i <= boot_chunks {
                     (i - 1) as u16
@@ -1570,7 +1601,7 @@ mod tests {
             ("/tok/6.18.2-orchard/initrd", b"070701"),
             ("/tok/6.18.2-orchard/t8010-j71b.dtb", DTB),
         ];
-        let d = lwvm_disk(&files, false);
+        let d = lwvm_disk(&files, false, BOOT_BLOCKS);
         let listing = list(&d, Wanted::File("t8010-j71b.dtb")).unwrap();
         let [good] = &listing.entries[..] else {
             panic!()
@@ -1580,14 +1611,23 @@ mod tests {
         assert_eq!(good.root(), Uuid::try_parse(ROOT).ok());
 
         // A boot partition scattered over the disk is not one range: not listed
-        let scattered = lwvm_disk(&files, true);
+        let scattered = lwvm_disk(&files, true, BOOT_BLOCKS);
         assert_eq!(
             list(&scattered, Wanted::Any).err().unwrap(),
             "Expected exactly one XBOOTLDR boot partition, found 0"
         );
 
+        // The map and descriptor expose one contiguous chunk while the FAT
+        // volume still describes the original 40 MiB partition. Its metadata
+        // must not escape that LwVM range.
+        let short = lwvm_disk(&[], false, 16);
+        assert_eq!(
+            list(&short, Wanted::Any).err().unwrap(),
+            "/loader/entries: read error"
+        );
+
         // A header that fails its checksum, with no good copy, is no table
-        let damaged = lwvm_disk(&files, false);
+        let damaged = lwvm_disk(&files, false, BOOT_BLOCKS);
         damaged.borrow_mut()[0x30] ^= 1;
         assert_eq!(
             list(&damaged, Wanted::Any).err().unwrap(),
@@ -1599,6 +1639,38 @@ mod tests {
     fn disk_errors() {
         let empty = disk(&[], false);
         assert!(list(&empty, Wanted::Any).unwrap().entries.is_empty());
+
+        // The FAT boot sector still describes the full formatted volume, but
+        // the partition table exposes only two 4 KiB blocks. FAT metadata
+        // beyond that boundary must not be read from the following partition.
+        let short = disk(&[], false);
+        gpt_entry(
+            &mut short.borrow_mut(),
+            0,
+            XBOOTLDR,
+            uuid!("11111111-2222-4333-8444-555555555555"),
+            BOOT_LBA,
+            BOOT_LBA + 1,
+        );
+        assert_eq!(
+            list(&short, Wanted::Any).err().unwrap(),
+            "/loader/entries: read error"
+        );
+
+        let reversed = disk(&[], false);
+        gpt_entry(
+            &mut reversed.borrow_mut(),
+            0,
+            XBOOTLDR,
+            uuid!("11111111-2222-4333-8444-555555555555"),
+            BOOT_LBA,
+            BOOT_LBA - 1,
+        );
+        assert_eq!(
+            list(&reversed, Wanted::Any).err().unwrap(),
+            "Partition table read error"
+        );
+
         let two = disk(&[], true);
         let err = list(&two, Wanted::Any).err().unwrap();
         assert_eq!(err, "Expected exactly one XBOOTLDR boot partition, found 2");
