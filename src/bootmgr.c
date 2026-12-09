@@ -17,9 +17,15 @@
 
 #ifdef CHAINLOADING
 
-#define KERNEL_ALIGN (2 << 20)
-#define MAX_NAME     256
-#define ARM64_MAGIC  0x644d5241 /* "ARM\x64" */
+#define KERNEL_ALIGN        (2 << 20)
+#define MAX_NAME            256
+#define ARM64_MAGIC         0x644d5241 /* "ARM\x64" */
+#define BOOT_EVIDENCE_COUNT 5
+
+struct boot_evidence {
+    const char *name;
+    const char *value;
+};
 
 struct boot_files {
     void *kernel;
@@ -29,6 +35,7 @@ struct boot_files {
     void *devicetree;
     size_t devicetree_size;
     char *options;
+    struct boot_evidence evidence[BOOT_EVIDENCE_COUNT];
 };
 
 /*
@@ -59,7 +66,7 @@ const char *bootmgr_board(void)
     return board;
 }
 
-int rust_boot_entry_load(const char *id, const char *devicetree, bool splash,
+int rust_boot_entry_load(const char *id, const char *devicetree, bool splash, u32 map_runs,
                          struct boot_files *files);
 
 /* Called from Rust: the entry's splash, pixels as b, g, r, 0, centred on black. */
@@ -145,12 +152,26 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
     heapblock_set_limit(NULL);
 
     struct boot_files files;
+    u32 map_runs = 0;
+#ifdef __arm__
+    map_runs = main_storage_map_runs();
+#endif
     if (rust_boot_entry_load(id_arg ? id : NULL, devicetree_arg ? devicetree : NULL,
-                             !(flags & BOOTMGR_NO_SPLASH), &files) < 0)
+                             !(flags & BOOTMGR_NO_SPLASH), map_runs, &files) < 0)
         return -1;
     void *kernel = unpack_kernel(files.kernel, files.kernel_size);
     if (!kernel)
         return -1;
+
+#ifdef __arm__
+    for (size_t i = 0; i < BOOT_EVIDENCE_COUNT; i++) {
+        if (!files.evidence[i].name || !files.evidence[i].value ||
+            kboot_set_chosen(files.evidence[i].name, files.evidence[i].value) < 0) {
+            printf("bootmgr: could not publish installed-boot evidence\n");
+            return -1;
+        }
+    }
+#endif
 
     main_storage_shutdown();
 
