@@ -45,17 +45,19 @@ A32_CRUMB_BUILD ?= 0x$(shell git rev-parse --short=8 HEAD 2>/dev/null || echo 0)
 ifneq ($(A32_CRUMB_PHYS),)
 BASE_CFLAGS += -DA32_CRUMB_PHYS=$(A32_CRUMB_PHYS) -DA32_CRUMB_BUILD=$(A32_CRUMB_BUILD)
 endif
-# A32_EARLY_WDT_SECS: arm the watchdog at entry (max 178); the proxy disarms
-# it when the host first talks to it. A32_WDT_LINUX_SECS: re-arm it for the
-# next stage instead of disarming (0 = disarm). A32_WDT_BASE: the watchdog
-# (wdt-version 1 chips: 0x3f103020).
-A32_EARLY_WDT_SECS ?= 0
-A32_WDT_LINUX_SECS ?= 0
+# The watchdog m1n1 arms for itself comes from the chip-id at runtime
+# (src/arm32/a32_wdt.c). These override it on every chip:
+# A32_EARLY_WDT_SECS: arm the watchdog at entry (max 178; 0 = never); the
+# proxy disarms it when the host first talks to it. A32_WDT_LINUX_SECS:
+# re-arm it for the next stage instead of disarming (0 = disarm).
+# A32_WDT_BASE: the watchdog (wdt-version 1 chips: 0x3f103020).
+A32_EARLY_WDT_SECS ?=
+A32_WDT_LINUX_SECS ?=
 A32_WDT_BASE ?= 0x3f103020
-ifneq ($(A32_EARLY_WDT_SECS),0)
+ifneq ($(A32_EARLY_WDT_SECS),)
 BASE_CFLAGS += -DA32_EARLY_WDT_SECS=$(A32_EARLY_WDT_SECS) -DA32_WDT_BASE=$(A32_WDT_BASE)
 endif
-ifneq ($(A32_WDT_LINUX_SECS),0)
+ifneq ($(A32_WDT_LINUX_SECS),)
 BASE_CFLAGS += -DA32_WDT_LINUX_SECS=$(A32_WDT_LINUX_SECS) -DA32_WDT_BASE=$(A32_WDT_BASE)
 endif
 

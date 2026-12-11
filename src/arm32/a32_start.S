@@ -17,7 +17,7 @@ _start:
     cpsid   aif, #0x13          @ SVC, IRQ/FIQ/abort masked
     mov     r8, r0              @ boot arguments
 
-#ifdef A32_EARLY_WDT_SECS
+#if defined(A32_EARLY_WDT_SECS) && A32_EARLY_WDT_SECS > 0
     /*
      * Arm the watchdog before anything that can hang, with iBoot's own
      * wdt_enable() sequence (iBEC n42 12H321 @ 0xbff01bb4). It counts at
@@ -75,7 +75,7 @@ _start:
 .L_stack_bot:   .word _stack_bot
 .L_rel_start:   .word _rel_start
 .L_rel_end:     .word _rel_end
-#ifdef A32_EARLY_WDT_SECS
+#if defined(A32_EARLY_WDT_SECS) && A32_EARLY_WDT_SECS > 0
 .L_wdt_base:    .word A32_WDT_BASE
 .L_wdt_ticks:   .word (A32_EARLY_WDT_SECS * 24000000)
 #endif

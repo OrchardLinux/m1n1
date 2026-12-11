@@ -4,11 +4,16 @@
  * The watchdog of the 32-bit chips (wdt-version 1): the whole device is
  * four registers, a 24 MHz counter, two compare values and a control word.
  *
- * With A32_EARLY_WDT_SECS, a32_start.S arms it before any C code runs, the
- * way iBoot's wdt_enable() does (iBEC n42 12H321 @ 0xbff01bb4: CTRL = 0,
- * BITE = timeout, CUR = 0x80000000, CTRL = 0xc, CUR = 0; iBoot uses 120 s).
- * A hang anywhere before the host talks to the proxy then resets the SoC,
- * and with auto-boot=true the phone comes back up in iOS on its own.
+ * m1n1 arms it for its own start-up the way iBoot's wdt_enable() does
+ * (iBEC n42 12H321 @ 0xbff01bb4: CTRL = 0, BITE = timeout, CUR = 0x80000000,
+ * CTRL = 0xc, CUR = 0; iBoot uses 120 s). A hang anywhere before the host
+ * talks to the proxy then resets the SoC, and with auto-boot=true the phone
+ * comes back up in iOS on its own.
+ *
+ * One build serves every board: wdt_early_init() arms it as soon as the
+ * ADT is read. A build that sets A32_EARLY_WDT_SECS instead arms it in
+ * a32_start.S, before any C code runs, on every chip (0 = never), and
+ * A32_WDT_LINUX_SECS sets the hand-over window the same way.
  */
 
 #include "../wdt.h"
@@ -28,8 +33,30 @@
 
 static u64 wdt_base = 0;
 
-#ifdef A32_EARLY_WDT_SECS
+/*
+ * The windows m1n1 arms the watchdog with by itself, on every chip: iBEC
+ * leaves it off for a bootx (iBEC n42 12H321 arms it only for another boot
+ * target), so nothing would bring a hung m1n1 or Linux back to iOS. Every
+ * 32-bit chip (A5, A5X, A6, A6X) has this watchdog at /arm-io/wdt, and
+ * Linux takes it over there (arch/arm/mach-apple/apple_wdt_clkevt.c).
+ */
+#define WDT_DEFAULT_EARLY_SECS      20
+#define WDT_DEFAULT_NEXT_STAGE_SECS 170
+
+/* Armed by m1n1 for its own start-up: on until the host talks to the proxy */
+#if defined(A32_EARLY_WDT_SECS) && A32_EARLY_WDT_SECS > 0
 static bool wdt_early_armed = true;
+static u32 wdt_early_secs = A32_EARLY_WDT_SECS;
+#else
+static bool wdt_early_armed = false;
+static u32 wdt_early_secs = 0;
+#endif
+
+/* The window the next stage gets at the hand-over; 0 disarms */
+#ifdef A32_WDT_LINUX_SECS
+static u32 wdt_next_stage_secs = A32_WDT_LINUX_SECS;
+#else
+static u32 wdt_next_stage_secs = 0;
 #endif
 
 static u64 wdt_regs(void)
@@ -52,31 +79,64 @@ static void wdt_arm(u64 base, u32 ticks)
     sysop("dsb");
 }
 
-void wdt_disable(void)
+static int wdt_find(void)
 {
     int path[8];
     int node = adt_path_offset_trace(adt, "/arm-io/wdt", path);
 
     if (node < 0) {
         printf("WDT node not found!\n");
-        return;
+        return -1;
     }
 
     if (adt_get_reg(adt, path, "reg", 0, &wdt_base, NULL)) {
         printf("Failed to get WDT reg property!\n");
         wdt_base = 0;
-        return;
+        return -1;
     }
 
+    return 0;
+}
+
+/* Called from _start_c as soon as get_device_info() has read the chip-id */
+void wdt_early_init(void)
+{
+#ifndef A32_WDT_LINUX_SECS
+    wdt_next_stage_secs = WDT_DEFAULT_NEXT_STAGE_SECS;
+#endif
+#ifndef A32_EARLY_WDT_SECS
+    u32 early_secs = WDT_DEFAULT_EARLY_SECS;
+
+    if (wdt_find())
+        return;
+
+    /* What iBoot handed over: CTRL, and whether the counter runs */
+    u32 ctrl = read32(wdt_base + WDT_CTRL);
+    u32 cur = read32(wdt_base + WDT_CUR_TIME);
+    for (volatile u32 i = 0; i < 10000; i++)
+        ;
+    bool counting = read32(wdt_base + WDT_CUR_TIME) != cur;
+
+    wdt_arm(wdt_base, early_secs * WDT_TICKS_PER_SEC);
+    wdt_early_secs = early_secs;
+    wdt_early_armed = true;
+    printf("WDT armed for chip 0x%x: %u s (found CTRL 0x%x, counter %s)\n", chip_id, early_secs,
+           ctrl, counting ? "running" : "stopped");
+#endif
+}
+
+void wdt_disable(void)
+{
+    if (wdt_find())
+        return;
+
     printf("WDT registers @ 0x%lx\n", wdt_base);
-#ifdef A32_EARLY_WDT_SECS
     if (wdt_early_armed) {
-        /* Ours, armed at entry: it stays on until the host talks to the proxy */
-        printf("WDT left armed (%d s from entry, now 0x%x ticks)\n", A32_EARLY_WDT_SECS,
+        /* Ours: it stays on until the host talks to the proxy */
+        printf("WDT left armed (%u s window, now 0x%x ticks)\n", wdt_early_secs,
                read32(wdt_base + WDT_CUR_TIME));
         return;
     }
-#endif
     write32(wdt_base + WDT_CTRL, 0);
     printf("WDT disabled\n");
 }
@@ -90,13 +150,11 @@ void wdt_proxy_waiting(void)
 
 static void wdt_usb_extend(void)
 {
-#ifdef A32_EARLY_WDT_SECS
     u64 base = wdt_regs();
 
     /* No printf here: runs from USB EP0 callbacks where fbcon output breaks timing */
     if (wdt_early_armed && base)
         wdt_arm(base, WDT_USB_DEBUG_SECS * WDT_TICKS_PER_SEC);
-#endif
 }
 
 void wdt_usb_enumerated(void)
@@ -125,13 +183,11 @@ void wdt_proxy_connected(void)
         return;
     seen = true;
     a32_crumb_stage(CRUMB_PROXY_HOST);
-#ifdef A32_EARLY_WDT_SECS
     if (wdt_early_armed) {
         write32(wdt_regs() + WDT_CTRL, 0);
         wdt_early_armed = false;
         printf("WDT disarmed: proxy host connected\n");
     }
-#endif
 }
 
 /* Called by next_stage_enter with the MMU off, right before the jump */
@@ -142,15 +198,13 @@ void wdt_handover(void)
     a32_crumb_stage(CRUMB_HANDOVER);
     if (!base)
         return;
-#if defined(A32_WDT_LINUX_SECS) && A32_WDT_LINUX_SECS > 0
-    /* The next stage gets a fresh window; it must disarm (CTRL = 0) or be reset */
-    wdt_arm(base, (u32)A32_WDT_LINUX_SECS * WDT_TICKS_PER_SEC);
-#else
-    write32(base + WDT_CTRL, 0);
-#endif
-#ifdef A32_EARLY_WDT_SECS
+    if (wdt_next_stage_secs) {
+        /* The next stage gets a fresh window; it must disarm (CTRL = 0) or be reset */
+        wdt_arm(base, wdt_next_stage_secs * WDT_TICKS_PER_SEC);
+    } else {
+        write32(base + WDT_CTRL, 0);
+    }
     wdt_early_armed = false;
-#endif
 }
 
 void wdt_reboot(void)
