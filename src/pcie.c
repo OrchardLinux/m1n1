@@ -583,18 +583,22 @@ static int pcie_init_controller(int controller, const char *path)
                 printf("pcie: Error applying apcie-phy-ip-tunables for %s\n", path);
                 return -1;
             }
-        } else if (adt_getprop(adt, adt_offset, pll_prop, NULL) ||
-                   adt_getprop(adt, adt_offset, auspma_prop, NULL)) {
-            if (tunables_apply_local_addr(path, pll_prop, state->phy_ip_base[phy])) {
+        } else {
+            bool has_pll = adt_getprop(adt, adt_offset, pll_prop, NULL) != NULL;
+            bool has_auspma = adt_getprop(adt, adt_offset, auspma_prop, NULL) != NULL;
+
+            if (has_pll && tunables_apply_local_addr(path, pll_prop, state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", pll_prop, path);
                 return -1;
             }
-            if (tunables_apply_local_addr(path, auspma_prop, state->phy_ip_base[phy])) {
+            if (has_auspma &&
+                tunables_apply_local_addr(path, auspma_prop, state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", auspma_prop, path);
                 return -1;
             }
-        } else {
-            printf("pcie: No PHY IP tunables\n");
+            if (!has_pll && !has_auspma) {
+                printf("pcie: No PHY IP tunables\n");
+            }
         }
 
         if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
