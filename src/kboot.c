@@ -484,6 +484,26 @@ static int dt_set_memory(void)
         }
     }
 
+    // Without a DCP nothing uses the part of /vram behind the boot framebuffer. iBoot sizes it for
+    // several screens, and iOS hands all of it to its allocator as ordinary memory.
+    u64 vram_base, vram_size;
+    if (!display_get_config() && !display_get_vram(&vram_base, &vram_size)) {
+        u64 fb_size = cur_boot_args.video.stride * cur_boot_args.video.height;
+        u64 tail_start = ALIGN_UP(vram_base + fb_size, get_page_size());
+        u64 tail_end = ALIGN_DOWN(vram_base + vram_size, get_page_size());
+
+        if (tail_start < tail_end && (tail_start >= dram_max || tail_end <= dram_min)) {
+            printf("FDT: Adding unused video memory (%lx..%lx) to RAM map\n", tail_start, tail_end);
+
+            if (num_regions >= MAX_MEM_REGIONS) {
+                bail("FDT: Out of memory regions for video memory\n");
+            }
+
+            memreg[num_regions].start = cpu_to_fdt64(tail_start);
+            memreg[num_regions++].size = cpu_to_fdt64(tail_end - tail_start);
+        }
+    }
+
     int node = fdt_path_offset(dt, "/memory");
     if (node < 0)
         bail("FDT: /memory node not found in devtree\n");
