@@ -295,6 +295,7 @@ static const struct atc_fuse_hw atc_fuses[] = {
     {"atc-phy,t6000", 5, atc_fuses_t6000_port5, ARRAY_SIZE(atc_fuses_t6000_port5)},
     {"atc-phy,t8103", 0, atc_fuses_t8103_port0, ARRAY_SIZE(atc_fuses_t8103_port0)},
     {"atc-phy,t8103", 1, atc_fuses_t8103_port1, ARRAY_SIZE(atc_fuses_t8103_port1)},
+    {"atc-phy,t8027", -1, NULL, 0},
 };
 
 static u32 read_fuse(const struct atc_fuse_info *fuse)
