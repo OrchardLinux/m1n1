@@ -202,6 +202,19 @@ const struct dart_params dart_t8110 = {
     .tlb_invalidate = dart_t8110_tlb_invalidate,
 };
 
+static void dart_enable_stream(uintptr_t regs, enum dart_type_t type, u8 device)
+{
+    switch (type) {
+        case DART_T8020:
+        case DART_T6000:
+            set32(regs + DART_T8020_ENABLED_STREAMS, BIT(device & 0x1f));
+            break;
+        case DART_T8110:
+            write32(regs + DART_T8110_ENABLE_STREAMS + 4 * (device >> 5), BIT(device & 0x1f));
+            break;
+    }
+}
+
 dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type)
 {
     dart_dev_t *dart = calloc(1, sizeof(*dart));
@@ -235,14 +248,13 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
         case DART_T6000:
             if (read32(dart->regs + DART_T8020_CONFIG) & DART_T8020_CONFIG_LOCK)
                 dart->locked = true;
-            set32(dart->regs + DART_T8020_ENABLED_STREAMS, BIT(device & 0x1f));
             break;
         case DART_T8110:
             if (read32(dart->regs + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR)
                 dart->locked = true;
-            write32(dart->regs + DART_T8110_ENABLE_STREAMS + 4 * (device >> 5), BIT(device & 0x1f));
             break;
     }
+    dart_enable_stream(dart->regs, type, device);
 
     dart->keep = keep_pts;
 
@@ -291,11 +303,16 @@ error:
  */
 void dart_mirror(dart_dev_t *dart, uintptr_t base)
 {
+    if (!dart || !base)
+        return;
+
     dart_dev_t copy = *dart;
     dart_dev_t *other = &copy;
 
     other->regs = base;
     other->mirror = 0;
+
+    dart_enable_stream(other->regs, dart->type, dart->device);
     for (int i = 0; i < dart->params->ttbr_count; i++)
         write32(DART_TTBR(other, i), read32(DART_TTBR(dart, i)));
     write32(DART_TCR(other), read32(DART_TCR(dart)));
@@ -761,12 +778,30 @@ u64 dart_find_iova(dart_dev_t *dart, s64 start, size_t len)
 
 void dart_shutdown(dart_dev_t *dart)
 {
-    if (!dart->locked && !dart->keep)
-        write32(DART_TCR(dart), dart->params->tcr_disabled);
+    if (!dart)
+        return;
 
-    for (int i = 0; i < dart->params->ttbr_count; ++i)
-        if (is_heap(dart->l1[i]))
+    dart_dev_t copy = *dart;
+    dart_dev_t *other = NULL;
+    if (dart->mirror) {
+        copy.regs = dart->mirror;
+        copy.mirror = 0;
+        other = &copy;
+    }
+
+    if (!dart->locked && !dart->keep) {
+        write32(DART_TCR(dart), dart->params->tcr_disabled);
+        if (other)
+            write32(DART_TCR(other), dart->params->tcr_disabled);
+    }
+
+    for (int i = 0; i < dart->params->ttbr_count; ++i) {
+        if (is_heap(dart->l1[i])) {
             write32(DART_TTBR(dart, i), 0);
+            if (other)
+                write32(DART_TTBR(other, i), 0);
+        }
+    }
 
     for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
         for (int i = 0; i < SZ_16K / 8; ++i) {
@@ -781,6 +816,7 @@ void dart_shutdown(dart_dev_t *dart)
     }
 
     dart->params->tlb_invalidate(dart);
+    dart->mirror = 0;
 
     for (int i = 0; i < dart->params->ttbr_count; ++i)
         if (is_heap(dart->l1[i]))
