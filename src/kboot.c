@@ -1404,8 +1404,8 @@ static int dt_set_wifi(void)
     /* Macs carry an antenna SKU; iPhones and iPads have none. */
     uint8_t info[16];
     if (ADT_GETPROP_ARRAY(adt, anode, "wifi-antenna-sku-info", info) >= 0) {
-        char antenna[8];
-        memcpy(antenna, &info[8], sizeof(antenna));
+        char antenna[9] = {0};
+        memcpy(antenna, &info[8], 8);
         fdt_setprop_string(dt, node, "apple,antenna-sku", antenna);
     }
 
