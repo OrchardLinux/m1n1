@@ -281,6 +281,13 @@ struct state {
 
 static struct state controllers[NUM_CONTROLLERS];
 
+static bool adt_has_tunable(int offset, const char *name)
+{
+    u32 len = 0;
+
+    return adt_getprop(adt, offset, name, &len) && len > 0;
+}
+
 static int pcie_init_controller(int controller, const char *path)
 {
     struct state *state = &controllers[controller];
@@ -310,12 +317,14 @@ static int pcie_init_controller(int controller, const char *path)
         printf("pcie: Initializing t8020 PCIe controller\n");
     } else if (adt_is_compatible(adt, adt_offset, "apcie,t8027")) {
         /*
-         * T8027 (A12X/Z) uses the same shared register layout and single
-         * combined PHY-IP tunables set as T8020, with 3 reg entries per port
-         * (config, PHY, PHY IP; no LTSSM debug register) and no fuse table.
+         * T8027 (A12X/Z) follows AppleT802xPCIe's RC/PHY init sequence, which
+         * matches T8030 (no rc+0x4 write, 200ms PHYIF wait, single combined
+         * apcie-phy-ip-tunables, and rc+0x34 bit 0 clear after PHY init), with
+         * 3 reg entries per port (config, PHY, PHY IP; no LTSSM debug register)
+         * and no fuse table.
          */
         fuse_bits = NULL;
-        state->pcie_regs = &regs_t8xxx_t600x;
+        state->pcie_regs = &regs_t8030;
         printf("pcie: Initializing t8027 PCIe controller\n");
     } else if (adt_is_compatible(adt, adt_offset, "apcie,t8030")) {
         fuse_bits = pcie_fuse_bits_t8030;
@@ -481,18 +490,18 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
-    if (!adt_getprop(adt, adt_offset, "apcie-axi2af-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-axi2af-tunables")) {
         printf("pcie: No axi2af tunables\n");
     } else if (tunables_apply_local(path, "apcie-axi2af-tunables", state->pcie_regs->axi_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-axi2af-tunables", path);
         return -1;
     }
 
-    /* ??? (not in AppleT803xPCIe's sequence) */
+    /* ??? (not in AppleT802xPCIe / AppleT803xPCIe's sequence) */
     if (controller == APCIE && state->pcie_regs->type != APCIE_T8030)
         write32(state->rc_base + 0x4, 0);
 
-    if (!adt_getprop(adt, adt_offset, "apcie-common-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-common-tunables")) {
         printf("pcie: No common tunables\n");
     } else if (tunables_apply_local(path, "apcie-common-tunables", state->pcie_regs->rc_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-common-tunables", path);
@@ -503,7 +512,7 @@ static int pcie_init_controller(int controller, const char *path)
      * Initialize PHY.
      */
 
-    if (!adt_getprop(adt, adt_offset, "apcie-phy-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-phy-tunables")) {
         printf("pcie: No PHY tunables\n");
     } else if (tunables_apply_local(path, "apcie-phy-tunables", state->pcie_regs->phy_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-phy-tunables", path);
@@ -560,7 +569,10 @@ static int pcie_init_controller(int controller, const char *path)
         }
 
         if (state->pcie_regs->type == APCIE_T8030) {
-            if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables", state->phy_ip_base[phy])) {
+            if (!adt_has_tunable(adt_offset, "apcie-phy-ip-tunables")) {
+                printf("pcie: No PHY IP tunables\n");
+            } else if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables",
+                                                 state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", "apcie-phy-ip-tunables", path);
                 return -1;
             }
@@ -578,14 +590,14 @@ static int pcie_init_controller(int controller, const char *path)
             snprintf(auspma_prop, sizeof(auspma_prop), "apcie-phy-%d-ip-auspma-tunables", phy);
         }
 
-        if (adt_getprop(adt, adt_offset, "apcie-phy-ip-tunables", NULL)) {
+        if (adt_has_tunable(adt_offset, "apcie-phy-ip-tunables")) {
             if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables", state->phy_ip_base[phy])) {
                 printf("pcie: Error applying apcie-phy-ip-tunables for %s\n", path);
                 return -1;
             }
         } else {
-            bool has_pll = adt_getprop(adt, adt_offset, pll_prop, NULL) != NULL;
-            bool has_auspma = adt_getprop(adt, adt_offset, auspma_prop, NULL) != NULL;
+            bool has_pll = adt_has_tunable(adt_offset, pll_prop);
+            bool has_auspma = adt_has_tunable(adt_offset, auspma_prop);
 
             if (has_pll && tunables_apply_local_addr(path, pll_prop, state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", pll_prop, path);
@@ -636,7 +648,7 @@ static int pcie_init_controller(int controller, const char *path)
         }
     }
 
-    /* AppleT803xPCIe::_enableRootComplex, after the PHY */
+    /* AppleT802xPCIe / AppleT803xPCIe::_enableRootComplex, after the PHY */
     if (state->pcie_regs->type == APCIE_T8030)
         clear32(state->rc_base + 0x34, 0x1);
 
@@ -769,7 +781,7 @@ static int pcie_init_controller(int controller, const char *path)
                 write32(state->port_base[port] + 0x83c, 0x0);
         }
 
-        if (!adt_getprop(adt, bridge_offset, "apcie-config-tunables", NULL)) {
+        if (!adt_has_tunable(bridge_offset, "apcie-config-tunables")) {
             printf("pcie: No config tunables for %s\n", bridge);
         } else if (tunables_apply_local_addr(bridge, "apcie-config-tunables",
                                              state->port_base[port])) {
@@ -854,7 +866,7 @@ static int pcie_init_controller(int controller, const char *path)
         /* Make Designware PCIe Core registers writable. */
         set32(config_base + DWC_DBI_RO_WR, DWC_DBI_RO_WR_EN);
 
-        if (!adt_getprop(adt, bridge_offset, "pcie-rc-tunables", NULL)) {
+        if (!adt_has_tunable(bridge_offset, "pcie-rc-tunables")) {
             printf("pcie: No RC tunables for %s\n", bridge);
         } else if (tunables_apply_local_addr(bridge, "pcie-rc-tunables", config_base)) {
             printf("pcie: Error applying %s for %s\n", "pcie-rc-tunables", bridge);
@@ -864,7 +876,7 @@ static int pcie_init_controller(int controller, const char *path)
         static const char *const shadow[] = {"pcie-rc-gen3-shadow-tunables",
                                              "pcie-rc-gen4-shadow-tunables"};
         for (int i = 0; i < 2; i++) {
-            if (!adt_getprop(adt, bridge_offset, shadow[i], NULL))
+            if (!adt_has_tunable(bridge_offset, shadow[i]))
                 continue;
             if (tunables_apply_local_addr(bridge, shadow[i], config_base)) {
                 printf("pcie: Error applying %s for %s\n", shadow[i], bridge);
