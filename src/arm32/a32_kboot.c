@@ -325,6 +325,12 @@ void kboot_set_initrd(void *start, size_t size)
     initrd_size = size;
 }
 
+// No ARMv7 device has a notch: the panel is always handed over whole.
+void kboot_show_notch(bool show)
+{
+    UNUSED(show);
+}
+
 int kboot_set_chosen(const char *name, const char *value)
 {
     int i = 0;

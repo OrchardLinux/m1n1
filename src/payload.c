@@ -247,7 +247,7 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("autoboot=")) {
         autoboot = val[0] == '1';
     } else if (IS_VAR("notch=")) {
-        kboot_show_notch(!strcmp(val, "show"));
+        kboot_show_notch(strcmp(val, "hide") != 0);
     } else {
         printf("Unknown variable %s\n", *p);
     }

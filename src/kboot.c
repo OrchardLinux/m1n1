@@ -69,10 +69,12 @@ int dt_set_gpu(void *dt);
         goto err;                                                                                  \
     } while (0)
 
-// Hide the notch by default; a payload variable notch=show, or building with
-// -DSHOW_NOTCH=1, hands the whole panel to the kernel instead.
+// Hand the whole panel, notch included, to the kernel by default: the desktop
+// keeps its bar and windows clear of the notch from the board's screen data.
+// A payload variable notch=hide, or building with -DSHOW_NOTCH=0, moves the
+// framebuffer below the notch instead.
 #ifndef SHOW_NOTCH
-#define SHOW_NOTCH 0
+#define SHOW_NOTCH 1
 #endif
 static bool show_notch = SHOW_NOTCH;
 
