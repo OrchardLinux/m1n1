@@ -39,10 +39,11 @@ struct usb_drd_regs {
 
 // length of the format string is is used as buffer size
 // limits the USB instance numbers to reasonable 2 digits
-#define FMT_DART_PATH        "/arm-io/dart-usb%u"
-#define FMT_DART_MAPPER_PATH "/arm-io/dart-usb%u/mapper-usb%u"
-#define FMT_ATC_PATH         "/arm-io/atc-phy%u"
-#define FMT_DRD_PATH         "/arm-io/usb-drd%u"
+#define FMT_DART_PATH            "/arm-io/dart-usb%u"
+#define FMT_DART_MAPPER_PATH     "/arm-io/dart-usb%u/mapper-usb%u"
+#define FMT_DART_DRD_MAPPER_PATH "/arm-io/dart-usb%u/mapper-usb-drd%u"
+#define FMT_ATC_PATH             "/arm-io/atc-phy%u"
+#define FMT_DRD_PATH             "/arm-io/usb-drd%u"
 // HPM_PATH string is at most
 // "/arm-io/i2cX" (12) + "/" + hpmBusManagerX (14) + "/" + "hpmX" (4) + '\0'
 #define MAX_HPM_PATH_LEN 40
@@ -70,9 +71,9 @@ usb_type_t usb_type = USB_TYPE_DWC3;
 #define PIPEHANDLER_NATIVE_POWER_DOWN    GENMASK(3, 0)
 
 /*
- * A12/A13 iPhones (Lightning): one USB2 port, its ADT nodes unnumbered
- * (usb-drd, atc-phy, dart-usb/mapper-usb-drd) and the phy an AUSB one
- * (atc-phy,t8030: registers at reg 1). Cascadia downstream.
+ * A12X/Z iPads and A13 iPhones: USB2 AUSB PHY at atc-phy reg 1 (atc-phy,t8027
+ * and atc-phy,t8030) with no pipehandler (reg 3) on usb-drd. A13 ADT nodes are
+ * unnumbered (usb-drd, atc-phy, dart-usb/mapper-usb-drd). Cascadia downstream.
  */
 #define AUSB_CTL                  0x00
 #define AUSB_CTL_RESET            BIT(0)
@@ -116,8 +117,15 @@ static dart_dev_t *usb_dart_init(u32 idx)
     char path[48];
 
     snprintf(path, sizeof(path), FMT_DART_MAPPER_PATH, idx, idx);
-    usb_bare_path(path, sizeof(path), "/arm-io/dart-usb/mapper-usb-drd", idx);
     mapper_offset = adt_path_offset(adt, path);
+    if (mapper_offset < 0) {
+        snprintf(path, sizeof(path), FMT_DART_DRD_MAPPER_PATH, idx, idx);
+        mapper_offset = adt_path_offset(adt, path);
+    }
+    if (mapper_offset < 0) {
+        usb_bare_path(path, sizeof(path), "/arm-io/dart-usb/mapper-usb-drd", idx);
+        mapper_offset = adt_path_offset(adt, path);
+    }
     if (mapper_offset < 0) {
         // Device not present
         return NULL;
@@ -159,15 +167,17 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
         return -1;
     }
 
-    regs->ausb = adt_is_compatible(adt, adt_phy_offset, "atc-phy,t8030");
+    regs->ausb = adt_is_compatible(adt, adt_phy_offset, "atc-phy,t8027") ||
+                 adt_is_compatible(adt, adt_phy_offset, "atc-phy,t8030");
     if (adt_get_reg(adt, adt_phy_path, "reg", regs->ausb ? 1 : 0, &regs->atc, NULL) < 0) {
-        printf("usb: Error getting reg with index 0 for %s.\n", phy_path);
+        printf("usb: Error getting reg with index %d for %s.\n", regs->ausb ? 1 : 0, phy_path);
         return -1;
     }
     if (adt_get_reg(adt, adt_drd_path, "reg", 0, &regs->drd_regs, NULL) < 0) {
         printf("usb: Error getting reg with index 0 for %s.\n", drd_path);
         return -1;
     }
+    regs->drd_regs_unk3 = 0;
     /* the pipehandler (reg 3) is the Type-C port's; the AUSB port has none */
     if (!regs->ausb && adt_get_reg(adt, adt_drd_path, "reg", 3, &regs->drd_regs_unk3, NULL) < 0) {
         printf("usb: Error getting reg with index 3 for %s.\n", drd_path);
@@ -342,24 +352,39 @@ void usb_spmi_init(void)
     usb_is_initialized = true;
 }
 
-static int usb_init_i2c(const char *i2c_path)
+static int usb_i2c_for_each_hpm(const char *i2c_path,
+                                void (*cb)(i2c_dev_t *i2c, const char *hpm_path, const char *name,
+                                           u32 idx, bool force),
+                                bool force)
 {
     char hpm_path[MAX_HPM_PATH_LEN];
 
-    int node = adt_path_offset(adt, i2c_path);
-    if (node < 0)
+    int i2c_node = adt_path_offset(adt, i2c_path);
+    if (i2c_node < 0)
         return 0;
 
-    node = adt_first_child_offset(adt, node);
-    if (node < 0)
+    int mngr_node = -1;
+    bool has_direct_cd3217 = false;
+    int child = i2c_node;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        if (adt_is_compatible(adt, child, "usbc,manager")) {
+            mngr_node = child;
+            break;
+        }
+        if (adt_is_compatible(adt, child, "usbc,cd3217"))
+            has_direct_cd3217 = true;
+    }
+
+    if (mngr_node < 0 && !has_direct_cd3217)
         return 0;
 
-    if (!adt_is_compatible(adt, node, "usbc,manager"))
-        return 0;
-
-    const char *hpm_mngr_name = adt_get_name(adt, node);
-    if (!hpm_mngr_name || strnlen(hpm_mngr_name, 16) >= 16)
-        return 0;
+    const char *hpm_mngr_name = NULL;
+    if (mngr_node >= 0) {
+        hpm_mngr_name = adt_get_name(adt, mngr_node);
+        if (!hpm_mngr_name || strnlen(hpm_mngr_name, 16) >= 16)
+            return 0;
+    }
 
     i2c_dev_t *i2c = i2c_init(i2c_path);
     if (!i2c) {
@@ -367,32 +392,67 @@ static int usb_init_i2c(const char *i2c_path)
         return -1;
     }
 
-    ADT_FOREACH_CHILD(adt, node)
-    {
-        const char *name = adt_get_name(adt, node);
-        if (!name || memcmp(name, "hpm", 3) || name[4] != '\0')
-            continue; // unexpected hpm node name
-        u32 idx = name[3] - '0';
-        if (idx >= USB_IODEV_COUNT)
-            continue; // unexpected hpm index
+    if (mngr_node >= 0) {
+        int node = mngr_node;
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            const char *name = adt_get_name(adt, node);
+            if (!name || memcmp(name, "hpm", 3) || !name[3] || name[4] != '\0')
+                continue; // unexpected hpm node name
+            u32 idx = name[3] - '0';
+            if (idx >= USB_IODEV_COUNT)
+                continue; // unexpected hpm index
 
-        snprintf(hpm_path, sizeof(hpm_path), "%s/%s/%s", i2c_path, hpm_mngr_name, name);
-
-        tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
-        if (!tps) {
-            printf("usb: failed to init %s\n", name);
-            continue;
+            snprintf(hpm_path, sizeof(hpm_path), "%s/%s/%s", i2c_path, hpm_mngr_name, name);
+            cb(i2c, hpm_path, name, idx, force);
         }
+    } else {
+        u32 idx = 0;
+        int node = i2c_node;
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            if (!adt_is_compatible(adt, node, "usbc,cd3217"))
+                continue;
+            if (idx >= USB_IODEV_COUNT)
+                break;
 
-        if (tps6598x_disable_irqs(tps, &tps6598x_irq_state[idx]))
-            printf("usb: unable to disable IRQ masks for %s\n", name);
+            const char *name = adt_get_name(adt, node);
+            if (!name)
+                continue;
 
-        tps6598x_shutdown(tps);
+            int ret = snprintf(hpm_path, sizeof(hpm_path), "%s/%s", i2c_path, name);
+            if (ret < 0 || (size_t)ret >= sizeof(hpm_path))
+                continue;
+
+            cb(i2c, hpm_path, name, idx++, force);
+        }
     }
 
     i2c_shutdown(i2c);
 
     return 0;
+}
+
+static void usb_init_hpm(i2c_dev_t *i2c, const char *hpm_path, const char *name, u32 idx,
+                         bool force)
+{
+    UNUSED(force);
+
+    tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
+    if (!tps) {
+        printf("usb: failed to init %s\n", name);
+        return;
+    }
+
+    if (tps6598x_disable_irqs(tps, &tps6598x_irq_state[idx]))
+        printf("usb: unable to disable IRQ masks for %s\n", name);
+
+    tps6598x_shutdown(tps);
+}
+
+static int usb_init_i2c(const char *i2c_path)
+{
+    return usb_i2c_for_each_hpm(i2c_path, usb_init_hpm, false);
 }
 
 static void usb_t8020_dart_setup(void)
@@ -646,57 +706,28 @@ void usb_init(void)
     usb_is_initialized = true;
 }
 
+static void usb_restore_hpm(i2c_dev_t *i2c, const char *hpm_path, const char *name, u32 idx,
+                            bool force)
+{
+    if (iodev_get_usage(IODEV_USB0 + idx) && !force)
+        return;
+
+    if (!tps6598x_irq_state[idx].valid)
+        return;
+
+    tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
+    if (!tps)
+        return;
+
+    if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
+        printf("usb: unable to restore IRQ masks for %s\n", name);
+
+    tps6598x_shutdown(tps);
+}
+
 void usb_i2c_restore_irqs(const char *i2c_path, bool force)
 {
-    char hpm_path[MAX_HPM_PATH_LEN];
-
-    int node = adt_path_offset(adt, i2c_path);
-    if (node < 0)
-        return;
-
-    node = adt_first_child_offset(adt, node);
-    if (node < 0)
-        return;
-
-    if (!adt_is_compatible(adt, node, "usbc,manager"))
-        return;
-
-    const char *hpm_mngr_name = adt_get_name(adt, node);
-    if (!hpm_mngr_name || strnlen(hpm_mngr_name, 16) >= 16)
-        return;
-
-    i2c_dev_t *i2c = i2c_init(i2c_path);
-    if (!i2c) {
-        printf("usb: i2c init failed.\n");
-        return;
-    }
-
-    ADT_FOREACH_CHILD(adt, node)
-    {
-        const char *name = adt_get_name(adt, node);
-        if (!name || memcmp(name, "hpm", 3) || name[4] != '\0')
-            continue; // unexpected hpm node name
-        u32 idx = name[3] - '0';
-        if (idx >= USB_IODEV_COUNT)
-            continue; // unexpected hpm index
-
-        if (iodev_get_usage(IODEV_USB0 + idx) && !force)
-            continue;
-
-        if (tps6598x_irq_state[idx].valid) {
-            snprintf(hpm_path, sizeof(hpm_path), "%s/%s/%s", i2c_path, hpm_mngr_name, name);
-            tps6598x_dev_t *tps = hpm_init(i2c, hpm_path);
-            if (!tps)
-                continue;
-
-            if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
-                printf("usb: unable to restore IRQ masks for %s\n", name);
-
-            tps6598x_shutdown(tps);
-        }
-    }
-
-    i2c_shutdown(i2c);
+    usb_i2c_for_each_hpm(i2c_path, usb_restore_hpm, force);
 }
 
 void usb_hpm_restore_irqs(bool force)
