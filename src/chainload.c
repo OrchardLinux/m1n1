@@ -48,9 +48,9 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
         printf("chainload: Failed to find SEPFW\n");
         return -1;
     }
-    // A12 restore boots reserve 149MB here, more than the heap, and Linux
-    // does not use the SEP
-    if (chip_id == T8020)
+    // A12 and A12X/Z restore boots reserve 149MB here, more than the heap,
+    // and Linux does not use the SEP
+    if (chip_id == T8020 || chip_id == T8027)
         sepfw[1] = 0;
 
     image_size += sepfw[1];
