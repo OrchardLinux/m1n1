@@ -1103,27 +1103,33 @@ static int dt_set_battery_vmax(void)
 
 /*
  * The A9's AOP firmware also takes the AOP target number and the chip's ID and
- * revision in its boot arguments, and each motion sensor's factory
- * calibration, which iBoot resolves from syscfg into the sensor's node below
- * iop-aop-nub. Copy them into the AOP's node and its sensor child nodes of the
- * same name; the calibration keeps its name with an "apple," prefix.
+ * revision in its boot arguments, and each sensor's factory calibration, which
+ * iBoot resolves from syscfg into the sensor's node below iop-aop-nub. Copy
+ * them into the AOP's node and its matching sensor child nodes (by exact name,
+ * falling back to device_type when boards suffix ADT sensor names such as
+ * als-1-c4 / als-2-c3).
  */
-static const char *const aop_sensor_calibrations[] = {
-    "low-temp-accel-offset",
-    "accel-sensitivity-calibration",
-    "accel-range-sensitivity-cal",
-    "accel-interrupt-calibration",
-    "gyro-sensitivity-calibration",
-    "gyro-range-sensitivity-cal",
-    "gyro-interrupt-calibration",
-    "gyro-trim-calibration",
-    "pressure-offset-calibration",
-    "pressure-accel-sensitivity",
-    "pressure-heater-resistance",
+static const struct {
+    const char *adt;
+    const char *fdt;
+} aop_sensor_calibrations[] = {
+    {"low-temp-accel-offset", "apple,low-temp-accel-offset"},
+    {"accel-sensitivity-calibration", "apple,accel-sensitivity-calibration"},
+    {"accel-range-sensitivity-cal", "apple,accel-range-sensitivity-cal"},
+    {"accel-interrupt-calibration", "apple,accel-interrupt-calibration"},
+    {"gyro-sensitivity-calibration", "apple,gyro-sensitivity-calibration"},
+    {"gyro-range-sensitivity-cal", "apple,gyro-range-sensitivity-cal"},
+    {"gyro-interrupt-calibration", "apple,gyro-interrupt-calibration"},
+    {"gyro-trim-calibration", "apple,gyro-trim-calibration"},
+    {"pressure-offset-calibration", "apple,pressure-offset-calibration"},
+    {"pressure-accel-sensitivity", "apple,pressure-accel-sensitivity"},
+    {"pressure-heater-resistance", "apple,pressure-heater-resistance"},
     /* compass: the A11 AOP's magnetometer */
-    "compass-calibration",
-    "compass-orientation",
-    "compass-sens-calibration",
+    {"compass-calibration", "apple,compass-calibration"},
+    {"compass-orientation", "apple,compass-orientation"},
+    {"compass-sens-calibration", "apple,compass-sens-calibration"},
+    /* als: AOP ambient light sensor calibration (syscfg/CSCI or syscfg/LSCI) */
+    {"alsCalibration", "apple,als-calibration"},
 };
 
 static int dt_set_aop_sensors(int node)
@@ -1151,22 +1157,32 @@ static int dt_set_aop_sensors(int node)
     ADT_FOREACH_CHILD(adt, sensor)
     {
         const char *name = adt_get_name(adt, sensor);
+        const char *target = name;
+        int child = fdt_subnode_offset(dt, node, target);
+        if (child < 0) {
+            u32 type_len;
+            const char *type = adt_getprop(adt, sensor, "device_type", &type_len);
+            if (type && type_len > 1 && type[type_len - 1] == '\0') {
+                target = type;
+                child = fdt_subnode_offset(dt, node, target);
+            }
+        }
+        if (child < 0)
+            continue;
 
         for (size_t i = 0; i < ARRAY_SIZE(aop_sensor_calibrations); i++) {
             u32 len;
-            const u8 *blob = adt_getprop(adt, sensor, aop_sensor_calibrations[i], &len);
+            const u8 *blob = adt_getprop(adt, sensor, aop_sensor_calibrations[i].adt, &len);
             if (!blob || !len || (len >= 7 && !memcmp(blob, "syscfg/", 7)))
                 continue;
 
             /* Earlier properties may have moved the sensor's node. */
-            int child = fdt_subnode_offset(dt, node, name);
+            child = fdt_subnode_offset(dt, node, target);
             if (child < 0)
                 break;
 
-            char prop[64];
-            snprintf(prop, sizeof(prop), "apple,%s", aop_sensor_calibrations[i]);
-            if (fdt_setprop(dt, child, prop, blob, len))
-                bail("FDT: failed to set %s/%s\n", name, prop);
+            if (fdt_setprop(dt, child, aop_sensor_calibrations[i].fdt, blob, len))
+                bail("FDT: failed to set %s/%s\n", target, aop_sensor_calibrations[i].fdt);
         }
     }
     return 0;

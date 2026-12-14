@@ -595,11 +595,11 @@ const struct feat_t *cpufreq_get_features(void)
 }
 
 /*
- * T8020: iBoot leaves the rails under a control that does not follow the
- * pstate, so every pstate above 2 runs on pstate 2's voltage and hangs the
- * SoC sooner or later. Clearing the mask in 0xa0000 hands the rails to
- * software, as AppleT8020PMGR does, and Linux then sets the CPU rails on
- * every switch. Each rail keeps its current code.
+ * T8020 / T8027: iBoot leaves the rails under a control that does not follow
+ * the pstate, so every pstate above 2 runs on pstate 2's voltage and hangs the
+ * SoC sooner or later. Clearing the mask in 0xa0000 hands the 7 rails to
+ * software, as AppleT8020PMGR / AppleT8027PMGR does, and Linux then sets the
+ * CPU rails on every switch. Each rail keeps its current code.
  */
 #define T8020_VOLTAGE_CTL     0xa0000
 #define T8020_VOLTAGE_CTL_HW  GENMASK(14, 8)
@@ -640,7 +640,7 @@ int cpufreq_init(void)
 {
     printf("cpufreq: Initializing clusters\n");
 
-    if (chip_id == T8020)
+    if (chip_id == T8020 || chip_id == T8027)
         return cpufreq_init_t8020();
 
     const struct cluster_t *cluster = cpufreq_get_clusters();

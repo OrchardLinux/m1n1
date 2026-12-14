@@ -89,14 +89,18 @@ struct copy_rule {
     int blobsize;
     u32 nkeys;
     const char *keys[10];
+    // the ADT may lack the property: leave the parameter out then
+    bool optional;
 };
 
 #define SPACER "\xff\xff\xff\xff"
 
 struct copy_rule copy_rules[] = {
     {
+        // not in the A12Z's (J417) ADT
         .prop = "asio-ascwrap-tunables",
         .fw_param = PARAM_TUNABLES,
+        .optional = true,
     },
     {
         .blobsize = 0x1b80,
@@ -192,6 +196,10 @@ struct sio_data *sio_setup_fwdata(const char *adt_path)
         }
 
         const u8 *adt_blob = adt_getprop(adt, node, rule->prop, &len);
+        if (!adt_blob && rule->optional) {
+            printf("%s: no ADT property '%s', skipped\n", __func__, rule->prop);
+            continue;
+        }
         if (!adt_blob) {
             printf("%s: missing ADT property '%s'\n", __func__, rule->prop);
             goto err;
