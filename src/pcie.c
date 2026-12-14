@@ -299,9 +299,10 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
-    if (adt_is_compatible(adt, adt_offset, "apcie,t8020")) {
+    if (adt_is_compatible(adt, adt_offset, "apcie,t8020") ||
+        adt_is_compatible(adt, adt_offset, "apcie,t8027")) {
         /*
-         * T8020 uses the T8103 register layout.  Its ADT provides one
+         * T8020 and T8027 use the T8103 register layout.  Its ADT provides one
          * combined PHY-IP tunables set and does not provide usable fuse
          * descriptions, so initialize it from those tunables alone.
          */

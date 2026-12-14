@@ -10,6 +10,8 @@ jobs:
   test:
     name: Pytest (${{ matrix.os }} + ${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
+    # A stuck toolchain install fails the run instead of holding it for hours
+    timeout-minutes: 20
 
     strategy:
       matrix:
@@ -50,10 +52,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y llvm lld
 
-      - name: Install Clang on macOS w/ brew
+      # Homebrew builds no bottles for Intel Macs any more (since September
+      # 2026): `brew install llvm lld` compiles LLVM and a dozen dependencies
+      # from source, for hours. Take conda-forge's prebuilt osx-64 LLVM instead.
+      - name: Install Clang on macOS (conda-forge)
         if: matrix.compiler == 'llvm-brew'
         run: |
-          brew install llvm lld
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/llvm" \
+            -c conda-forge clang lld llvm-tools
+          echo "TOOLCHAIN=$RUNNER_TEMP/llvm/bin/" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/llvm/bin/clang" --version
+          "$RUNNER_TEMP/llvm/bin/ld.lld" --version
 
       - name: Run pytest with clang
         if: matrix.os == 'ubuntu-24.04' && matrix.compiler == 'llvm'
