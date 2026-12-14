@@ -187,6 +187,22 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
     return 0;
 }
 
+/*
+ * The A12X/A12Z's dwc2 device controller at 0x25d100000, the one iBoot's DFU
+ * uses and Linux runs its USB gadget on, has no ADT node, so no path above
+ * powers it. Its PMGR devices: USB 112, C0_USBCTL 113, C0_USB2DEV 115, 119 and
+ * C0-USB-DART 177.
+ */
+static void usb_t8027_dwc2_power(void)
+{
+    static const u32 t8027_usb_ps[] = {112, 113, 115, 119, 177};
+
+    for (size_t i = 0; i < ARRAY_SIZE(t8027_usb_ps); i++) {
+        if (pmgr_power_enable(t8027_usb_ps[i]) < 0)
+            printf("usb: T8027 pmgr %u enable failed\n", t8027_usb_ps[i]);
+    }
+}
+
 int usb_phy_bringup(u32 idx)
 {
     char path[24];
@@ -211,6 +227,8 @@ int usb_phy_bringup(u32 idx)
         usb_bare_path(drd, sizeof(drd), "/arm-io/usb-drd", idx);
         if (pmgr_adt_power_enable(dart) < 0 || pmgr_adt_power_enable(drd) < 0)
             return -1;
+        if (chip_id == T8027)
+            usb_t8027_dwc2_power();
         usb_ausb_bringup(usb_regs.atc, path);
         return 0;
     }
