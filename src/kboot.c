@@ -69,10 +69,29 @@ int dt_set_gpu(void *dt);
         goto err;                                                                                  \
     } while (0)
 
+// Hand the whole panel, notch included, to the kernel by default: the desktop
+// keeps its bar and windows clear of the notch from the board's screen data.
+// A payload variable notch=hide, or building with -DSHOW_NOTCH=0, moves the
+// framebuffer below the notch instead.
+#ifndef SHOW_NOTCH
+#define SHOW_NOTCH 1
+#endif
+static bool show_notch = SHOW_NOTCH;
+
+void kboot_show_notch(bool show)
+{
+    show_notch = show;
+}
+
 void get_notchless_fb(u64 *fb_base, u64 *fb_height)
 {
     *fb_base = cur_boot_args.video.base;
     *fb_height = cur_boot_args.video.height;
+
+    if (show_notch) {
+        printf("FDT: Showing the notch: framebuffer is the whole panel\n");
+        return;
+    }
 
     int node = adt_path_offset(adt, "/product");
 
