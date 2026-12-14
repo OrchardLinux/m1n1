@@ -885,7 +885,21 @@ static int dt_set_bluetooth_cal(int anode, int node, const char *adt_name, const
         return 0;
     }
 
-    fdt_setprop(dt, node, fdt_name, cal_blob, len);
+    /*
+     * iBoot replaces the IPSW's "syscfg/BCAL" style references with the
+     * unit's record. One it left unresolved is no calibration: forwarding
+     * the reference's text would hand the chip garbage instead.
+     */
+    if (len >= 7 && !memcmp(cal_blob, "syscfg/", 7)) {
+        printf("ADT: %s is an unresolved syscfg reference, not forwarded\n", adt_name);
+        return 0;
+    }
+
+    /* Without it only Bluetooth fails, not the boot */
+    if (fdt_setprop(dt, node, fdt_name, cal_blob, len))
+        printf("FDT: couldn't set %s\n", fdt_name);
+    else
+        printf("FDT: Bluetooth %s, %u bytes\n", fdt_name, len);
     return 0;
 }
 
