@@ -357,6 +357,16 @@ static int usb_i2c_for_each_hpm(const char *i2c_path,
                                            u32 idx, bool force),
                                 bool force)
 {
+    /*
+     * On T8027 (A12X/Z iPads), /arm-io/i2c0/ace (usbc,cd3217) is managed by
+     * SMC firmware rather than AP-side HPM code, and iBSS leaves AP i2c0
+     * uninitialized for m1n1. Probing it stalls on two I2C timeouts, leaves
+     * i2c0 wedged, and provokes SMC ACE_ALLCALL_GET_IRQ_STATE errors while
+     * USB2 peripheral/gadget works without touching ACE.
+     */
+    if (chip_id == T8027)
+        return 0;
+
     char hpm_path[MAX_HPM_PATH_LEN];
 
     int i2c_node = adt_path_offset(adt, i2c_path);
