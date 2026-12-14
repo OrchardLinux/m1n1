@@ -145,8 +145,13 @@ class TestToolchain:
         sysname: str,
         machine: str,
         expected: dict,
+        monkeypatch,
     ):
         """Test toolchain for various combinations of uname values"""
+
+        # The default toolchain, not one CI picked with TOOLCHAIN/LLDDIR
+        monkeypatch.delenv("TOOLCHAIN", raising=False)
+        monkeypatch.delenv("LLDDIR", raising=False)
 
         u = uname_result([sysname, None, None, None, machine])
         expected["uname"] = u

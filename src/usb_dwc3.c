@@ -15,6 +15,7 @@
 #include "malloc.h"
 #include "memory.h"
 #include "ringbuffer.h"
+#include "soc.h"
 #include "string.h"
 #include "types.h"
 #include "usb_dwc3_regs.h"
@@ -1166,6 +1167,17 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
         u32 trb_offset = i * TRBS_PER_EP;
         dev->endpoints[i].trb = &dev->trbs[i * TRBS_PER_EP];
         dev->endpoints[i].trb_iova = TRB_BUFFER_IOVA + trb_offset * sizeof(struct dwc3_trb);
+    }
+
+    if (chip_id == T8027) {
+        /*
+         * T8027 has no M1 pipehandler dummy PHY and iBSS powers off usb3-phy
+         * before handing off. Route the USB2 PHY clock into the USB3 domain
+         * and disable delayed PIPE power-state changes before resetting so
+         * DCTL.CSFTRST and HS device mode work without a running USB3 PHY.
+         */
+        set32(dev->regs + DWC3_GUCTL1, DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK);
+        clear32(dev->regs + DWC3_GUSB3PIPECTL(0), DWC3_GUSB3PIPECTL_DEPOCHANGE);
     }
 
     /* reset the device side of the controller */

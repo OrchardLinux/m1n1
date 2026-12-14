@@ -33,10 +33,26 @@ tps6598x_dev_t *tps6598x_init(const char *adt_node, i2c_dev_t *i2c)
         return NULL;
     }
 
+    u8 addr;
     const u8 *iic_addr = adt_getprop(adt, adt_offset, "hpm-iic-addr", NULL);
-    if (iic_addr == NULL) {
-        printf("tps6598x: Error getting %s hpm-iic-addr\n.", adt_node);
-        return NULL;
+    if (iic_addr != NULL) {
+        addr = *iic_addr;
+    } else {
+        u32 reg_len = 0;
+        const void *reg = adt_getprop(adt, adt_offset, "reg", &reg_len);
+        u32 reg_addr = 0;
+
+        if (!reg || reg_len < sizeof(reg_addr)) {
+            printf("tps6598x: Error getting %s hpm-iic-addr or reg\n", adt_node);
+            return NULL;
+        }
+
+        memcpy(&reg_addr, reg, sizeof(reg_addr));
+        if (!reg_addr || reg_addr > 0x7f) {
+            printf("tps6598x: Invalid %s I2C address 0x%x\n", adt_node, reg_addr);
+            return NULL;
+        }
+        addr = reg_addr;
     }
 
     tps6598x_dev_t *dev = calloc(1, sizeof(*dev));
@@ -44,7 +60,7 @@ tps6598x_dev_t *tps6598x_init(const char *adt_node, i2c_dev_t *i2c)
         return NULL;
 
     dev->i2c = i2c;
-    dev->addr = *iic_addr;
+    dev->addr = addr;
     return dev;
 }
 
@@ -265,34 +281,54 @@ int tps6598x_enable_debugusb(void)
 
     ADT_FOREACH_CHILD(adt, node)
     {
-        int mngr_node;
-
         if (!adt_is_compatible(adt, node, "i2c,s5l8940x"))
             continue;
 
-        mngr_node = adt_first_child_offset(adt, node);
-        if (mngr_node < 0 || !adt_is_compatible(adt, mngr_node, "usbc,manager"))
+        const char *i2c_name = adt_get_name(adt, node);
+        if (!i2c_name)
             continue;
 
-        int it = mngr_node;
-        ADT_FOREACH_CHILD(adt, it)
+        int child = node;
+        ADT_FOREACH_CHILD(adt, child)
         {
-            if (!adt_is_compatible(adt, it, "usbc,cd3217"))
-                continue;
+            if (adt_is_compatible(adt, child, "usbc,manager")) {
+                int it = child;
+                ADT_FOREACH_CHILD(adt, it)
+                {
+                    if (!adt_is_compatible(adt, it, "usbc,cd3217"))
+                        continue;
 
-            const char *name = adt_get_name(adt, it);
-            if (strcmp(name, "hpm0"))
-                continue;
+                    const char *name = adt_get_name(adt, it);
+                    if (!name || strcmp(name, "hpm0"))
+                        continue;
 
-            ret = snprintf(i2c_path, sizeof(i2c_path), "/arm-io/%s", adt_get_name(adt, node));
-            if (ret < 0 || (size_t)ret >= sizeof(i2c_path))
-                continue;
-            ret = snprintf(hpm_path, sizeof(hpm_path), "/arm-io/%s/%s/%s", adt_get_name(adt, node),
-                           adt_get_name(adt, mngr_node), name);
-            if (ret < 0 || (size_t)ret >= sizeof(hpm_path))
-                continue;
+                    ret = snprintf(i2c_path, sizeof(i2c_path), "/arm-io/%s", i2c_name);
+                    if (ret < 0 || (size_t)ret >= sizeof(i2c_path))
+                        continue;
+                    ret = snprintf(hpm_path, sizeof(hpm_path), "/arm-io/%s/%s/%s", i2c_name,
+                                   adt_get_name(adt, child), name);
+                    if (ret < 0 || (size_t)ret >= sizeof(hpm_path))
+                        continue;
 
-            found = true;
+                    found = true;
+                    break;
+                }
+            } else if (adt_is_compatible(adt, child, "usbc,cd3217")) {
+                const char *name = adt_get_name(adt, child);
+                if (!name)
+                    continue;
+
+                ret = snprintf(i2c_path, sizeof(i2c_path), "/arm-io/%s", i2c_name);
+                if (ret < 0 || (size_t)ret >= sizeof(i2c_path))
+                    continue;
+                ret = snprintf(hpm_path, sizeof(hpm_path), "/arm-io/%s/%s", i2c_name, name);
+                if (ret < 0 || (size_t)ret >= sizeof(hpm_path))
+                    continue;
+
+                found = true;
+            }
+            if (found)
+                break;
         }
         if (found)
             break;
