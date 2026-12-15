@@ -439,8 +439,9 @@ where
 struct Partition {
     kind: Uuid,
     id: Uuid,
-    /// First 4 KiB block on the disk.
-    first: u64,
+    /// First 4 KiB block on the disk. `None`: an LwVM partition stored in
+    /// pieces, which only the kernel reads.
+    first: Option<u64>,
     /// Partition length in 4 KiB blocks.
     blocks: u64,
 }
@@ -468,7 +469,7 @@ where
             found.push(Partition {
                 kind: part.get_type_guid(),
                 id: part.get_partition_guid(),
-                first,
+                first: Some(first),
                 blocks,
             });
         }
@@ -526,9 +527,13 @@ where
     let mut roots = Vec::new();
     for part in disk_partitions(&open)? {
         if part.kind == XBOOTLDR {
-            boots += 1;
-            boot = Some((part.first, part.blocks));
+            // m1n1 reads the boot partition, so it has to be one range
+            if let Some(first) = part.first {
+                boots += 1;
+                boot = Some((first, part.blocks));
+            }
         } else if policy.accepts_root(part.kind) {
+            // The root is only named to the kernel, which reads it in pieces too
             roots.push(part.id);
         }
     }
@@ -2012,6 +2017,38 @@ mod tests {
             panic!()
         };
         // The root is found by the identity its LwVM entry carries
+        assert!(good.bootable(), "{:?}", good.problems);
+        assert_eq!(good.root(), Uuid::try_parse(ROOT).ok());
+
+        // A root iOS stored in pieces (the 16 GB iPad mini 1 after its Data
+        // shrank) is no range m1n1 could read, and it need not be: its entry
+        // still names it for the kernel.
+        let pieces = lwvm_disk(&files, false, BOOT_BLOCKS);
+        {
+            let mut raw = pieces.borrow_mut();
+            let boot_chunks = BOOT_BLOCKS.div_ceil(16) as usize;
+            // Two more chunks of disk; the root's second chunk is the last
+            // one, with a free chunk between it and the first
+            let media = raw.len() as u64 + 32 * BLOCK;
+            raw.resize(media as usize, 0);
+            raw[0x20..0x28].copy_from_slice(&media.to_le_bytes());
+            raw[0x200 + 0x80 + 40..0x200 + 0x80 + 48].copy_from_slice(&(32 * BLOCK).to_le_bytes());
+            let at = 0x800 + (boot_chunks + 3) * 2;
+            raw[at..at + 2].copy_from_slice(&((1u16 << 12) | 1).to_le_bytes());
+            raw[0x2c..0x30].fill(0);
+            let mut crc = !0u32;
+            for byte in raw[..BLOCK as usize].iter() {
+                crc ^= *byte as u32;
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            raw[0x2c..0x30].copy_from_slice(&(!crc).to_le_bytes());
+        }
+        let listing = list_policy(&pieces, Wanted::File("t8010-j71b.dtb"), Policy::Arm).unwrap();
+        let [good] = &listing.entries[..] else {
+            panic!()
+        };
         assert!(good.bootable(), "{:?}", good.problems);
         assert_eq!(good.root(), Uuid::try_parse(ROOT).ok());
 
