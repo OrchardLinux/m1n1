@@ -89,6 +89,16 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 	return -EOPNOTSUPP;
 }
 
+/*
+ * As in Linux, SanDisk's 1056-block package reports erased pages with
+ * status 49 even when the data phase is not all FF. This follows the
+ * package across controllers. Only the in-memory read buffer is cleared.
+ */
+static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
+{
+	return g->caus == 2 && g->blocks == 1056;
+}
+
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 				 unsigned int cau, unsigned int block,
 				 unsigned int page, u32 *row)
