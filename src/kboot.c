@@ -1217,8 +1217,7 @@ static int dt_set_aop_sensors(int node)
         if (turtle) {
             u32 len;
             const char *rev = adt_getprop(adt, sensor, "module-revision", &len);
-            if (rev && len > 1 && strnlen(rev, len) == len - 1 &&
-                strncmp(rev, "syscfg/", 7) &&
+            if (rev && len > 1 && strnlen(rev, len) == len - 1 && strncmp(rev, "syscfg/", 7) &&
                 fdt_setprop(dt, child, "apple,module-revision", rev, len))
                 bail("FDT: failed to set turtle/apple,module-revision\n");
 
@@ -1229,8 +1228,7 @@ static int dt_set_aop_sensors(int node)
         for (size_t i = 0; i < count; i++) {
             u32 len;
             const u8 *blob = adt_getprop(adt, sensor, props[i].adt, &len);
-            if (!blob || !len || (turtle && len > 64) ||
-                (len >= 7 && !memcmp(blob, "syscfg/", 7)))
+            if (!blob || !len || (turtle && len > 64) || (len >= 7 && !memcmp(blob, "syscfg/", 7)))
                 continue;
 
             /* Earlier properties may have moved the sensor's node. */
