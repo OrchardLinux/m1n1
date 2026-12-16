@@ -144,6 +144,7 @@ struct sftl_records {
 struct apple_sftl {
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *geo;
+	struct sftl_geometry medium_geo;	/* the profile with this medium's superblock count */
 	struct apple_sftl_vfl_source vfl_source;
 	bool vfl_degraded, context_degraded, native_context;
 	u8 roles[SFTL_MAX_SUBBLOCKS], block_flags[SFTL_MAX_SUBBLOCKS];
@@ -687,9 +688,21 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 	ret = sftl_vfl_reread(sftl, scan, group, page);
 	if (ret)
 		return ret;
-	/* The 13G36 loader compares FTLSuBlks (+12) with VFLSuBlks
-	 * (+14). An older, smaller FTL is a different address space.
+	/*
+	 * The same SanDisk package can report 1046 or 1047 superblocks.
+	 * Follow Linux when both header counts agree and fit the medium.
+	 * Keep rejecting mismatched FTL and VFL address spaces below.
 	 */
+	{
+		u16 ftl = get_unaligned_le16(scan->sample + 12);
+
+		if (ftl != sftl->geo->subblocks &&
+		    ftl == get_unaligned_le16(scan->sample + 14) && ftl &&
+		    ftl <= sftl->geo->vfl_first && ftl <= SFTL_MAX_SUBBLOCKS &&
+		    ftl + 16 >= sftl->geo->subblocks) {
+			sftl->medium_geo.subblocks = ftl;
+		}
+	}
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
 	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
@@ -2408,6 +2421,9 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	if (!sftl)
 		return -ENOMEM;
 	sftl->ppn = provider;
+	/* Keep the scan and the VFL reader on the same per-medium geometry. */
+	sftl->medium_geo = *geo;
+	geo = &sftl->medium_geo;
 	sftl->geo = geo;
 	sftl->runs = RB_ROOT;
 	sftl->append_block = U32_MAX;
