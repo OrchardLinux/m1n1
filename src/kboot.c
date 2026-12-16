@@ -1142,7 +1142,7 @@ static int dt_set_battery_vmax(void)
  * falling back to device_type when boards suffix ADT sensor names such as
  * als-1-c4 / als-2-c3).
  */
-static const struct {
+static const struct aop_sensor_calibration {
     const char *adt;
     const char *fdt;
 } aop_sensor_calibrations[] = {
@@ -1163,6 +1163,14 @@ static const struct {
     {"compass-sens-calibration", "apple,compass-sens-calibration"},
     /* als: AOP ambient light sensor calibration (syscfg/CSCI or syscfg/LSCI) */
     {"alsCalibration", "apple,als-calibration"},
+};
+
+/* Force sensor under the Home button. The binding allows up to 64 bytes per record. */
+static const struct aop_sensor_calibration turtle_calibrations[] = {
+    {"bt-pico-cal", "apple,bt-pico-cal"},
+    {"orb-offset-cal", "apple,orb-offset-cal"},
+    {"bt-inverse-filter-cal", "apple,bt-inverse-filter-cal"},
+    {"turtle-hot-probe-cal", "apple,turtle-hot-probe-cal"},
 };
 
 static int dt_set_aop_sensors(int node)
@@ -1203,10 +1211,26 @@ static int dt_set_aop_sensors(int node)
         if (child < 0)
             continue;
 
-        for (size_t i = 0; i < ARRAY_SIZE(aop_sensor_calibrations); i++) {
+        const struct aop_sensor_calibration *props = aop_sensor_calibrations;
+        size_t count = ARRAY_SIZE(aop_sensor_calibrations);
+        bool turtle = !strcmp(target, "turtle");
+        if (turtle) {
             u32 len;
-            const u8 *blob = adt_getprop(adt, sensor, aop_sensor_calibrations[i].adt, &len);
-            if (!blob || !len || (len >= 7 && !memcmp(blob, "syscfg/", 7)))
+            const char *rev = adt_getprop(adt, sensor, "module-revision", &len);
+            if (rev && len > 1 && strnlen(rev, len) == len - 1 &&
+                strncmp(rev, "syscfg/", 7) &&
+                fdt_setprop(dt, child, "apple,module-revision", rev, len))
+                bail("FDT: failed to set turtle/apple,module-revision\n");
+
+            props = turtle_calibrations;
+            count = ARRAY_SIZE(turtle_calibrations);
+        }
+
+        for (size_t i = 0; i < count; i++) {
+            u32 len;
+            const u8 *blob = adt_getprop(adt, sensor, props[i].adt, &len);
+            if (!blob || !len || (turtle && len > 64) ||
+                (len >= 7 && !memcmp(blob, "syscfg/", 7)))
                 continue;
 
             /* Earlier properties may have moved the sensor's node. */
@@ -1214,8 +1238,8 @@ static int dt_set_aop_sensors(int node)
             if (child < 0)
                 break;
 
-            if (fdt_setprop(dt, child, aop_sensor_calibrations[i].fdt, blob, len))
-                bail("FDT: failed to set %s/%s\n", target, aop_sensor_calibrations[i].fdt);
+            if (fdt_setprop(dt, child, props[i].fdt, blob, len))
+                bail("FDT: failed to set %s/%s\n", target, props[i].fdt);
         }
     }
     return 0;
