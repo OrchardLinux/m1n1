@@ -1865,6 +1865,185 @@ err:
     return -1;
 }
 
+struct apcie_t8027_tunable_info {
+    const char *adt_name;
+    const char *fdt_name;
+    int adt_reg_idx;
+    size_t fallback_size;
+};
+
+static const struct apcie_t8027_tunable_info apcie_t8027_host_tunables[] = {
+    {"apcie-axi2af-tunables", "apple,tunable-axi", 4, 0x8000},
+    {"apcie-common-tunables", "apple,tunable-common", 1, 0x4000},
+    {"apcie-phy-tunables", "apple,tunable-phy", 2, 0x1c000},
+    {"apcie-phy-ip-tunables", "apple,tunable-phy-ip", 3, 0x20000},
+};
+
+static bool adt_has_nonempty_prop(int adt_node, const char *name)
+{
+    u32 len = 0;
+
+    return adt_getprop(adt, adt_node, name, &len) && len > 0;
+}
+
+/*
+ * Forward the runtime ADT PCIe tunable blobs injected by iBSS on T8027 onto
+ * the Linux apple,t8027-pcie host and root-port nodes so Linux pcie-apple can
+ * replay them after ps_apcie_gp is power-gated during s2idle.
+ */
+static int dt_copy_apcie_t8027_tunables(void)
+{
+    int fdt_node = fdt_node_offset_by_compatible(dt, -1, "apple,t8027-pcie");
+    if (fdt_node < 0)
+        return 0;
+
+    const char *status = fdt_getprop(dt, fdt_node, "status", NULL);
+    if (status && !strcmp(status, "disabled"))
+        return 0;
+
+    const char *adt_path = "/arm-io/apcie";
+    int adt_trace[8];
+    int adt_node = adt_path_offset_trace(adt, adt_path, adt_trace);
+    if (adt_node < 0) {
+        adt_path = "/arm-io/apcie0";
+        adt_node = adt_path_offset_trace(adt, adt_path, adt_trace);
+    }
+    if (adt_node < 0 || !adt_is_compatible(adt, adt_node, "apcie,t8027"))
+        return 0;
+
+    u32 port_count = 0;
+    if (ADT_GETPROP(adt, adt_node, "#ports", &port_count) < 0 || port_count == 0)
+        return 0;
+
+    u32 reg_len = 0;
+    int port_reg_cnt = 0;
+    if (adt_getprop(adt, adt_node, "reg", &reg_len)) {
+        int port_regs = (int)(reg_len / 16) - 6;
+        if (port_regs > 0 && (port_regs % (int)port_count) == 0)
+            port_reg_cnt = port_regs / (int)port_count;
+    }
+
+    int forwarded = 0;
+
+    /* Mutate parent host node first so subnode offsets remain valid below. */
+    for (size_t i = 0; i < ARRAY_SIZE(apcie_t8027_host_tunables); ++i) {
+        const struct apcie_t8027_tunable_info *t = &apcie_t8027_host_tunables[i];
+
+        if (!adt_has_nonempty_prop(adt_node, t->adt_name))
+            continue;
+
+        u64 reg_size = 0;
+        if (adt_get_reg(adt, adt_trace, "reg", t->adt_reg_idx, NULL, &reg_size) < 0 || !reg_size)
+            reg_size = t->fallback_size;
+
+        struct adt_tunable_info info = {
+            .adt_name = t->adt_name,
+            .fdt_name = t->fdt_name,
+            .reg_offset = 0,
+            .reg_size = reg_size,
+            .required = false,
+        };
+
+        fdt_delprop(dt, fdt_node, info.fdt_name);
+        if (dt_append_acio_tunable(adt_node, fdt_node, &info) < 0) {
+            printf("FDT: APCIE: failed to convert '%s' tunable\n", info.adt_name);
+            fdt_delprop(dt, fdt_node, info.fdt_name);
+            continue;
+        }
+        forwarded++;
+    }
+
+    int fdt_port_node;
+    fdt_for_each_subnode(fdt_port_node, dt, fdt_node)
+    {
+        const char *port_status = fdt_getprop(dt, fdt_port_node, "status", NULL);
+        if (port_status && !strcmp(port_status, "disabled"))
+            continue;
+
+        int reg_prop_len;
+        const fdt32_t *reg = fdt_getprop(dt, fdt_port_node, "reg", &reg_prop_len);
+        if (!reg || reg_prop_len < (int)sizeof(*reg))
+            continue;
+
+        u32 port_idx = fdt32_ld(&reg[0]) >> 11;
+        if (port_idx >= port_count)
+            continue;
+
+        char bridge_path[64];
+        snprintf(bridge_path, sizeof(bridge_path), "%s/pci-bridge%u", adt_path, port_idx);
+        int adt_bridge = adt_path_offset(adt, bridge_path);
+        if (adt_bridge < 0)
+            continue;
+
+        if (adt_has_nonempty_prop(adt_bridge, "apcie-config-tunables")) {
+            u64 port_cfg_size = 0;
+            if (port_reg_cnt < 3 ||
+                adt_get_reg(adt, adt_trace, "reg", 6 + (int)port_idx * port_reg_cnt, NULL,
+                            &port_cfg_size) < 0 ||
+                !port_cfg_size)
+                port_cfg_size = 0x8000;
+
+            struct adt_tunable_info cfg_info = {
+                .adt_name = "apcie-config-tunables",
+                .fdt_name = "apple,tunable-config",
+                .reg_offset = 0,
+                .reg_size = port_cfg_size,
+                .required = false,
+            };
+
+            fdt_delprop(dt, fdt_port_node, cfg_info.fdt_name);
+            if (dt_append_acio_tunable(adt_bridge, fdt_port_node, &cfg_info) < 0) {
+                printf("FDT: APCIE: failed to convert '%s' tunable for %s\n", cfg_info.adt_name,
+                       bridge_path);
+                fdt_delprop(dt, fdt_port_node, cfg_info.fdt_name);
+            } else {
+                forwarded++;
+            }
+        }
+
+        static const char *const rc_adt_names[] = {
+            "pcie-rc-tunables",
+            "pcie-rc-gen3-shadow-tunables",
+            "pcie-rc-gen4-shadow-tunables",
+        };
+        bool rc_present = false;
+        for (size_t i = 0; i < ARRAY_SIZE(rc_adt_names); ++i)
+            rc_present |= adt_has_nonempty_prop(adt_bridge, rc_adt_names[i]);
+
+        if (rc_present) {
+            bool rc_added = false;
+            fdt_delprop(dt, fdt_port_node, "apple,tunable-rc");
+            for (size_t i = 0; i < ARRAY_SIZE(rc_adt_names); ++i) {
+                if (!adt_has_nonempty_prop(adt_bridge, rc_adt_names[i]))
+                    continue;
+
+                struct adt_tunable_info rc_info = {
+                    .adt_name = rc_adt_names[i],
+                    .fdt_name = "apple,tunable-rc",
+                    .reg_offset = 0,
+                    .reg_size = 0x8000,
+                    .required = false,
+                };
+                if (dt_append_acio_tunable(adt_bridge, fdt_port_node, &rc_info) < 0) {
+                    printf("FDT: APCIE: failed to convert '%s' tunable for %s\n", rc_info.adt_name,
+                           bridge_path);
+                    fdt_delprop(dt, fdt_port_node, "apple,tunable-rc");
+                    rc_added = false;
+                    break;
+                }
+                rc_added = true;
+            }
+            if (rc_added)
+                forwarded++;
+        }
+    }
+
+    if (forwarded)
+        printf("FDT: APCIE: forwarded %d T8027 PCIe tunable set(s) from %s\n", forwarded, adt_path);
+
+    return 0;
+}
+
 static int dt_set_pcie_tunables(void)
 {
     char adt_path[32];
@@ -1879,6 +2058,8 @@ static int dt_set_pcie_tunables(void)
 
         dt_copy_pciec_tunables(adt_path, fdt_alias);
     }
+
+    dt_copy_apcie_t8027_tunables();
 
     return 0;
 }
