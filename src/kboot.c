@@ -503,12 +503,13 @@ static int dt_set_memory(void)
         }
     }
 
-    // Without a DCP nothing uses the part of /vram behind the boot framebuffer. iBoot sizes it for
-    // several screens, and iOS hands all of it to its allocator as ordinary memory.
-    u64 vram_base, vram_size;
-    if (!display_get_config() && !display_get_vram(&vram_base, &vram_size)) {
-        u64 fb_size = cur_boot_args.video.stride * cur_boot_args.video.height;
-        u64 tail_start = ALIGN_UP(vram_base + fb_size, get_page_size());
+    // Without a DCP nothing uses the part of /vram behind what the boot layer scans out (the
+    // framebuffer and any further planes). iBoot sizes it for several screens, and iOS hands all of
+    // it to its allocator as ordinary memory.
+    u64 vram_base, vram_size, scanout_end;
+    if (!display_get_config() && !display_get_vram(&vram_base, &vram_size) &&
+        !display_get_scanout_end(vram_base, vram_size, &scanout_end)) {
+        u64 tail_start = ALIGN_UP(scanout_end, get_page_size());
         u64 tail_end = ALIGN_DOWN(vram_base + vram_size, get_page_size());
 
         if (tail_start < tail_end && (tail_start >= dram_max || tail_end <= dram_min)) {
