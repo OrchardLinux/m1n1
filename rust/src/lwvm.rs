@@ -8,9 +8,10 @@
 //! chunks; each map entry names the partition and the partition-relative
 //! chunk stored there. A copy of the header ends the first chunk.
 //!
-//! Only partitions whose chunks are stored in order and back to back are
-//! listed, each as one range of the disk. UUIDs are in network byte order.
-//! Read-only.
+//! A partition whose chunks are stored in order and back to back is one range
+//! of the disk. One that iOS stored in pieces is listed without a range: it
+//! is there, with its type and identity, but only the kernel can read it.
+//! UUIDs are in network byte order. Read-only.
 
 use alloc::vec::Vec;
 use fatfs::{Read, Seek, SeekFrom};
@@ -34,8 +35,9 @@ const SIGNATURE: [u8; 16] = [
 pub struct Partition {
     pub kind: Uuid,
     pub id: Uuid,
-    /// First 4 KiB block on the disk
-    pub first_block: u64,
+    /// First 4 KiB block on the disk; `None` for a partition stored in
+    /// pieces, which is no one range of the disk
+    pub first_block: Option<u64>,
     pub blocks: u64,
 }
 
@@ -86,8 +88,8 @@ fn read_at<R: Read + Seek>(disk: &mut R, at: u64, out: &mut [u8]) -> Result<(), 
     disk.read_exact(out).map_err(|_| ())
 }
 
-/// The contiguous partitions of an LwVM disk; `Ok(None)` if the disk has no
-/// LwVM header, `Err` if it could not be read.
+/// The partitions of an LwVM disk; `Ok(None)` if the disk has no LwVM
+/// header, `Err` if it could not be read.
 pub fn partitions<R: Read + Seek>(disk: &mut R) -> Result<Option<Vec<Partition>>, ()> {
     let mut header = alloc::vec![0u8; HEADER_SIZE];
     read_at(disk, 0, &mut header)?;
@@ -139,17 +141,15 @@ pub fn partitions<R: Read + Seek>(disk: &mut R) -> Result<Option<Vec<Partition>>
             continue;
         }
         let size = end - begin;
-        if seen[i] == 0xffff
-            || seen[i] == 0
-            || (seen[i] as u64) * chunk < size
-            || (seen[i] as u64 - 1) * chunk >= size
-        {
-            continue; // scattered over the disk: not one range
-        }
+        // Scattered over the disk, or not the chunks its size takes: no range
+        let one_range = seen[i] != 0xffff
+            && seen[i] != 0
+            && (seen[i] as u64) * chunk >= size
+            && (seen[i] as u64 - 1) * chunk < size;
         out.push(Partition {
             kind: Uuid::from_bytes(header[at..at + 16].try_into().unwrap()),
             id: Uuid::from_bytes(header[at + 16..at + 32].try_into().unwrap()),
-            first_block: first[i] as u64 * (chunk / BLOCK),
+            first_block: one_range.then(|| first[i] as u64 * (chunk / BLOCK)),
             blocks: size / BLOCK,
         });
     }
