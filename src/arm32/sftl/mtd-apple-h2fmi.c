@@ -847,11 +847,12 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
 				     b->page, H2FMI_PAGE_RAW, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
-		/* Normalise only the bounded read disturb the Linux reader accepts. */
-		if (fmi->inherited_ddr_only && *status == PPN_ST_ERASED &&
-		    h2fmi_raw_page_erased_bounded(*status, b->page,
-						H2FMI_CLEAN_MAX_NON_FF_BYTES,
-						H2FMI_CLEAN_MAX_ZERO_BITS))
+		if (*status == PPN_ST_ERASED &&
+		    (h2fmi_clean_by_status_package(&b->geometry) ||
+		     (fmi->inherited_ddr_only &&
+		      h2fmi_raw_page_erased_bounded(*status, b->page,
+						    H2FMI_CLEAN_MAX_NON_FF_BYTES,
+						    H2FMI_CLEAN_MAX_ZERO_BITS))))
 			memset(b->page, 0xff, H2FMI_PAGE_RAW);
 		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW))
 			ret = -EIO;
