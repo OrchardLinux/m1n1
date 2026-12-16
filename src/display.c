@@ -267,6 +267,88 @@ int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end)
     return 0;
 }
 
+/*
+ * The A11's pipe also fetches the panel's burn-in compensation (BIC) data. iBoot leaves it in
+ * /vram behind the planes (at its very end on the iPhone X, the panel serial in its header) and
+ * points the BICS block at it, which is also how AppleMobileDispH10P finds it at boot: 0x90004
+ * bit 0 enables BIC, and two sets of three address/length registers (0x9022c/0x90238 and
+ * 0x9025c/0x90268, channel c at 4 * c) give its data regions as 128-byte aligned bus addresses.
+ */
+#define BICS_CTRL      0x90004
+#define BICS_EN        BIT(0)
+#define BICS_SETS      2
+#define BICS_CHANNELS  3
+#define BICS_ADDR_MASK 0x7f
+
+static const u32 bics_regs[BICS_SETS][2] = {
+    {0x9022c, 0x90238},
+    {0x9025c, 0x90268},
+};
+
+/*
+ * Get the part of /vram the pipe fetches compensation data from. Returns 0 with *start == *end
+ * if it fetches none, and -1 if it may fetch data that cannot be located, so none of /vram may be
+ * handed out.
+ */
+int display_get_bic_range(u64 vram_base, u64 vram_size, u64 *start, u64 *end)
+{
+    *start = *end = 0;
+
+    // Only the A11's BICS block is known
+    if (chip_id != T8015)
+        return 0;
+
+    int path[8];
+    u64 adp, adp_size;
+    if (adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &adp, &adp_size) < 0 ||
+        adp_size < bics_regs[BICS_SETS - 1][1] + 4 * BICS_CHANNELS) {
+        printf("display: BICS window not found, keeping /vram\n");
+        return -1;
+    }
+
+    if (!(read32(adp + BICS_CTRL) & BICS_EN))
+        return 0;
+
+    // Bus addresses as for the planes: layer 0's plane 0 must be the boot framebuffer.
+    u64 fb_base = cur_boot_args.video.base;
+    u32 base0 = read32(adp + 0x50020) & ~ADP_TAG_MASK;
+    if (base0 != (u32)fb_base) {
+        printf("display: boot layer reads %x, not the framebuffer, keeping /vram\n", base0);
+        return -1;
+    }
+    u64 bus_offset = fb_base - base0;
+
+    u64 lo = ~0ULL, hi = 0;
+    for (int s = 0; s < BICS_SETS; s++) {
+        for (int c = 0; c < BICS_CHANNELS; c++) {
+            u64 len = read32(adp + bics_regs[s][1] + 4 * c);
+            if (!len)
+                continue;
+
+            u64 addr = bus_offset + (read32(adp + bics_regs[s][0] + 4 * c) & ~BICS_ADDR_MASK);
+            if (addr < vram_base || len > vram_size || addr - vram_base > vram_size - len) {
+                printf("display: BIC data at 0x%lx (0x%lx) outside /vram, keeping /vram\n", addr,
+                       len);
+                return -1;
+            }
+
+            lo = min(lo, addr);
+            hi = max(hi, addr + len);
+        }
+    }
+
+    if (!hi) {
+        printf("display: BIC enabled without data, keeping /vram\n");
+        return -1;
+    }
+
+    printf("display: BIC data at 0x%lx..0x%lx\n", lo, hi);
+    *start = lo;
+    *end = hi;
+    return 0;
+}
+
 static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
 {
     if (iova == 0) {

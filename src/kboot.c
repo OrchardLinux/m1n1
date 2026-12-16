@@ -504,23 +504,37 @@ static int dt_set_memory(void)
     }
 
     // Without a DCP nothing uses the part of /vram behind what the boot layer scans out (the
-    // framebuffer and any further planes). iBoot sizes it for several screens, and iOS hands all of
-    // it to its allocator as ordinary memory.
-    u64 vram_base, vram_size, scanout_end;
+    // framebuffer and any further planes) but the panel's compensation data on the A11. iBoot sizes
+    // /vram for several screens, and iOS hands the rest to its allocator as ordinary memory.
+    u64 vram_base, vram_size, scanout_end, bic_start, bic_end;
     if (!display_get_config() && !display_get_vram(&vram_base, &vram_size) &&
-        !display_get_scanout_end(vram_base, vram_size, &scanout_end)) {
+        !display_get_scanout_end(vram_base, vram_size, &scanout_end) &&
+        !display_get_bic_range(vram_base, vram_size, &bic_start, &bic_end)) {
         u64 tail_start = ALIGN_UP(scanout_end, get_page_size());
         u64 tail_end = ALIGN_DOWN(vram_base + vram_size, get_page_size());
+        u64 parts[2][2] = {{tail_start, tail_end}, {0, 0}};
 
-        if (tail_start < tail_end && (tail_start >= dram_max || tail_end <= dram_min)) {
-            printf("FDT: Adding unused video memory (%lx..%lx) to RAM map\n", tail_start, tail_end);
+        // Leave out the pages the compensation data touches, splitting the tail around them
+        if (bic_start < bic_end) {
+            parts[0][1] = min(tail_end, ALIGN_DOWN(bic_start, get_page_size()));
+            parts[1][0] = max(tail_start, ALIGN_UP(bic_end, get_page_size()));
+            parts[1][1] = tail_end;
+        }
+
+        for (int i = 0; i < 2; i++) {
+            u64 start = parts[i][0], end = parts[i][1];
+
+            if (start >= end || (start < dram_max && end > dram_min))
+                continue;
+
+            printf("FDT: Adding unused video memory (%lx..%lx) to RAM map\n", start, end);
 
             if (num_regions >= MAX_MEM_REGIONS) {
                 bail("FDT: Out of memory regions for video memory\n");
             }
 
-            memreg[num_regions].start = cpu_to_fdt64(tail_start);
-            memreg[num_regions++].size = cpu_to_fdt64(tail_end - tail_start);
+            memreg[num_regions].start = cpu_to_fdt64(start);
+            memreg[num_regions++].size = cpu_to_fdt64(end - start);
         }
     }
 
