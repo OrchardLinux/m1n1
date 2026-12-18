@@ -187,6 +187,168 @@ int display_get_vram(u64 *paddr, u64 *size)
     return 0;
 }
 
+/*
+ * Without a DCP the display pipe keeps scanning out the layer iBoot left. Some boot formats read a
+ * second plane, which iBoot places right behind the boot framebuffer in /vram: the A10 iPhone 7's
+ * 0x036e4001 and the A11's 0x03dc8001 keep the low bits / 8 more bits of every pixel there.
+ *
+ * Layer 0's plane base and stride registers in the pipe's ADP window (/arm-io/disp0 reg[0]);
+ * plane p's are 4 * p further. Bases are bus addresses with DRAM at bus 0 (iBoot leaves the
+ * display DART in bypass), and the low 6 bits of base and stride are tags.
+ */
+#define ADP_PLANES   2
+#define ADP_TAG_MASK 0x3f
+
+/*
+ * Get the end of what the boot layer reads, so that only /vram behind it goes to the kernel.
+ * Where the layer's registers are not known, that is the boot framebuffer. Returns -1 if the
+ * pipe may read more of /vram than can be told, so none of it may be handed out.
+ */
+int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end)
+{
+    u64 fb_base = cur_boot_args.video.base;
+    u64 height = cur_boot_args.video.height;
+    u32 base_reg, stride_reg;
+
+    *end = fb_base + cur_boot_args.video.stride * height;
+
+    switch (chip_id) {
+        case T8010:
+            // ADP_BASE / ADP_STRIDE, as Orchard's Linux drivers/gpu/drm/adbe reads them
+            base_reg = 0x4030;
+            stride_reg = 0x4038;
+            break;
+        case T8015:
+            // AppleMobileDispH10P, Orchard's docs/bring-up/d221-display.md
+            base_reg = 0x50020;
+            stride_reg = 0x50028;
+            break;
+        case T8020:
+        case T8027:
+            // These boot with 0x03dc8000, the 10-bit format that reads two planes on the A11,
+            // but where their layer keeps the second plane's registers is not known.
+            printf("display: boot layer planes unknown, keeping /vram\n");
+            return -1;
+        default:
+            return 0;
+    }
+
+    int path[8];
+    u64 adp, adp_size;
+    if (adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &adp, &adp_size) < 0 ||
+        adp_size < stride_reg + 4 * ADP_PLANES) {
+        printf("display: ADP window not found, keeping /vram\n");
+        return -1;
+    }
+
+    // Plane 0 must be the boot framebuffer; that also gives the bus offset.
+    u32 base0 = read32(adp + base_reg) & ~ADP_TAG_MASK;
+    if (base0 != (u32)fb_base) {
+        printf("display: boot layer reads %x, not the framebuffer, keeping /vram\n", base0);
+        return -1;
+    }
+    u64 bus_offset = fb_base - base0;
+
+    for (int p = 0; p < ADP_PLANES; p++) {
+        u64 base = bus_offset + (read32(adp + base_reg + 4 * p) & ~ADP_TAG_MASK);
+        u64 stride = read32(adp + stride_reg + 4 * p) & ~ADP_TAG_MASK;
+        // A plane may be subsampled; assume it has as many lines as the framebuffer.
+        u64 plane_end = base + stride * height;
+
+        // Unused, or outside /vram (such as a stale second plane of a one-plane format)
+        if (!stride || base >= vram_base + vram_size || plane_end <= vram_base)
+            continue;
+
+        printf("display: boot layer plane %d at 0x%lx..0x%lx\n", p, base, plane_end);
+        *end = max(*end, plane_end);
+    }
+
+    return 0;
+}
+
+/*
+ * The A11's pipe also fetches the panel's burn-in compensation (BIC) data. iBoot leaves it in
+ * /vram behind the planes (at its very end on the iPhone X, the panel serial in its header) and
+ * points the BICS block at it, which is also how AppleMobileDispH10P finds it at boot: 0x90004
+ * bit 0 enables BIC, and two sets of three address/length registers (0x9022c/0x90238 and
+ * 0x9025c/0x90268, channel c at 4 * c) give its data regions as 128-byte aligned bus addresses.
+ */
+#define BICS_CTRL      0x90004
+#define BICS_EN        BIT(0)
+#define BICS_SETS      2
+#define BICS_CHANNELS  3
+#define BICS_ADDR_MASK 0x7f
+
+static const u32 bics_regs[BICS_SETS][2] = {
+    {0x9022c, 0x90238},
+    {0x9025c, 0x90268},
+};
+
+/*
+ * Get the part of /vram the pipe fetches compensation data from. Returns 0 with *start == *end
+ * if it fetches none, and -1 if it may fetch data that cannot be located, so none of /vram may be
+ * handed out.
+ */
+int display_get_bic_range(u64 vram_base, u64 vram_size, u64 *start, u64 *end)
+{
+    *start = *end = 0;
+
+    // Only the A11's BICS block is known
+    if (chip_id != T8015)
+        return 0;
+
+    int path[8];
+    u64 adp, adp_size;
+    if (adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &adp, &adp_size) < 0 ||
+        adp_size < bics_regs[BICS_SETS - 1][1] + 4 * BICS_CHANNELS) {
+        printf("display: BICS window not found, keeping /vram\n");
+        return -1;
+    }
+
+    if (!(read32(adp + BICS_CTRL) & BICS_EN))
+        return 0;
+
+    // Bus addresses as for the planes: layer 0's plane 0 must be the boot framebuffer.
+    u64 fb_base = cur_boot_args.video.base;
+    u32 base0 = read32(adp + 0x50020) & ~ADP_TAG_MASK;
+    if (base0 != (u32)fb_base) {
+        printf("display: boot layer reads %x, not the framebuffer, keeping /vram\n", base0);
+        return -1;
+    }
+    u64 bus_offset = fb_base - base0;
+
+    u64 lo = ~0ULL, hi = 0;
+    for (int s = 0; s < BICS_SETS; s++) {
+        for (int c = 0; c < BICS_CHANNELS; c++) {
+            u64 len = read32(adp + bics_regs[s][1] + 4 * c);
+            if (!len)
+                continue;
+
+            u64 addr = bus_offset + (read32(adp + bics_regs[s][0] + 4 * c) & ~BICS_ADDR_MASK);
+            if (addr < vram_base || len > vram_size || addr - vram_base > vram_size - len) {
+                printf("display: BIC data at 0x%lx (0x%lx) outside /vram, keeping /vram\n", addr,
+                       len);
+                return -1;
+            }
+
+            lo = min(lo, addr);
+            hi = max(hi, addr + len);
+        }
+    }
+
+    if (!hi) {
+        printf("display: BIC enabled without data, keeping /vram\n");
+        return -1;
+    }
+
+    printf("display: BIC data at 0x%lx..0x%lx\n", lo, hi);
+    *start = lo;
+    *end = hi;
+    return 0;
+}
+
 static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
 {
     if (iova == 0) {
