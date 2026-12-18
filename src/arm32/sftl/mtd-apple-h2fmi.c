@@ -882,8 +882,53 @@ static struct apple_sftl *flash_sftl;
 static u32 flash_pages;
 static u32 flash_map_runs;
 
+/*
+ * The page read last, kept whole. A page holds four of the disk's 4 KiB
+ * blocks and m1n1 reads the disk a block at a time, so a file's neighbouring
+ * blocks used to read their page four times over. m1n1 never writes the
+ * flash, so a good page stays what the flash holds. Any other status goes to
+ * the package every time: the reader may ask for such a page again.
+ */
+static struct {
+	bool valid;
+	bool context;
+	unsigned int bus, cau, block, page;
+	u8 data[H2FMI_PAGE_DATA];
+	u8 oob[H2FMI_PAGE_OOB];
+} flash_last;
+
+static int flash_read_page(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block, unsigned int page, bool context,
+			   u8 *data, u8 *oob, u8 *status)
+{
+	int ret;
+
+	if (flash_last.valid && flash_last.bus == bus && flash_last.cau == cau &&
+	    flash_last.block == block && flash_last.page == page &&
+	    flash_last.context == context) {
+		memcpy(data, flash_last.data, H2FMI_PAGE_DATA);
+		memcpy(oob, flash_last.oob, H2FMI_PAGE_OOB);
+		*status = PPN_ST_GOOD;
+		return 0;
+	}
+
+	flash_last.valid = false;
+	ret = h2fmi_ppn_read(priv, bus, cau, block, page, context, data, oob, status);
+	if (ret || *status != PPN_ST_GOOD)
+		return ret;
+	memcpy(flash_last.data, data, H2FMI_PAGE_DATA);
+	memcpy(flash_last.oob, oob, H2FMI_PAGE_OOB);
+	flash_last.bus = bus;
+	flash_last.cau = cau;
+	flash_last.block = block;
+	flash_last.page = page;
+	flash_last.context = context;
+	flash_last.valid = true;
+	return 0;
+}
+
 static const struct apple_ppn_ops flash_ops = {
-	.read_page = h2fmi_ppn_read,
+	.read_page = flash_read_page,
 };
 
 static int flash_controller_init(void)
@@ -1039,6 +1084,7 @@ void main_storage_shutdown(void)
 	apple_sftl_free(flash_sftl);
 	flash_sftl = NULL;
 	flash_map_runs = 0;
+	flash_last.valid = false;
 }
 
 bool main_storage_flush(void)
