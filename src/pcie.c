@@ -281,6 +281,13 @@ struct state {
 
 static struct state controllers[NUM_CONTROLLERS];
 
+static bool adt_has_tunable(int offset, const char *name)
+{
+    u32 len = 0;
+
+    return adt_getprop(adt, offset, name, &len) && len > 0;
+}
+
 static int pcie_init_controller(int controller, const char *path)
 {
     struct state *state = &controllers[controller];
@@ -309,6 +316,17 @@ static int pcie_init_controller(int controller, const char *path)
         fuse_bits = NULL;
         state->pcie_regs = &regs_t8xxx_t600x;
         printf("pcie: Initializing t8020 PCIe controller\n");
+    } else if (adt_is_compatible(adt, adt_offset, "apcie,t8027")) {
+        /*
+         * T8027 (A12X/Z) follows AppleT802xPCIe's RC/PHY init sequence, which
+         * matches T8030 (no rc+0x4 write, 200ms PHYIF wait, single combined
+         * apcie-phy-ip-tunables, and rc+0x34 bit 0 clear after PHY init), with
+         * 3 reg entries per port (config, PHY, PHY IP; no LTSSM debug register)
+         * and no fuse table.
+         */
+        fuse_bits = NULL;
+        state->pcie_regs = &regs_t8030;
+        printf("pcie: Initializing t8027 PCIe controller\n");
     } else if (adt_is_compatible(adt, adt_offset, "apcie,t8030")) {
         fuse_bits = pcie_fuse_bits_t8030;
         state->pcie_regs = &regs_t8030;
@@ -384,6 +402,11 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
+    if (state->port_count == 0 || state->port_count > ARRAY_SIZE(state->port_base)) {
+        printf("pcie: Unsupported port count %u for %s\n", state->port_count, path);
+        return -1;
+    }
+
     u64 config_base;
     if (adt_get_reg(adt, adt_path, "reg", state->pcie_regs->config_idx, &config_base, NULL)) {
         printf("pcie: Error getting reg with index %d for %s\n", state->pcie_regs->config_idx,
@@ -447,34 +470,39 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
-    int port_regs = (reg_len / 16) - state->pcie_regs->shared_reg_count;
+    int port_regs = (int)(reg_len / 16) - state->pcie_regs->shared_reg_count;
 
-    if (port_regs % state->port_count) {
-        printf("pcie: %d port registers do not evenly divide into %d ports\n", port_regs,
+    if (port_regs < 0 || (port_regs % (int)state->port_count)) {
+        printf("pcie: %d port registers do not evenly divide into %u ports\n", port_regs,
                state->port_count);
         return -1;
     }
 
-    int port_reg_cnt = port_regs / state->port_count;
+    int port_reg_cnt = port_regs / (int)state->port_count;
     printf("pcie: ADT uses %d reg entries per port\n", port_reg_cnt);
+
+    if (port_reg_cnt < 3) {
+        printf("pcie: Unsupported reg entry count %d per port for %s\n", port_reg_cnt, path);
+        return -1;
+    }
 
     if (pmgr_adt_power_enable(path)) {
         printf("pcie: Error enabling power for %s\n", path);
         return -1;
     }
 
-    if (!adt_getprop(adt, adt_offset, "apcie-axi2af-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-axi2af-tunables")) {
         printf("pcie: No axi2af tunables\n");
     } else if (tunables_apply_local(path, "apcie-axi2af-tunables", state->pcie_regs->axi_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-axi2af-tunables", path);
         return -1;
     }
 
-    /* ??? (not in AppleT803xPCIe's sequence) */
+    /* ??? (not in AppleT802xPCIe / AppleT803xPCIe's sequence) */
     if (controller == APCIE && state->pcie_regs->type != APCIE_T8030)
         write32(state->rc_base + 0x4, 0);
 
-    if (!adt_getprop(adt, adt_offset, "apcie-common-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-common-tunables")) {
         printf("pcie: No common tunables\n");
     } else if (tunables_apply_local(path, "apcie-common-tunables", state->pcie_regs->rc_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-common-tunables", path);
@@ -485,7 +513,7 @@ static int pcie_init_controller(int controller, const char *path)
      * Initialize PHY.
      */
 
-    if (!adt_getprop(adt, adt_offset, "apcie-phy-tunables", NULL)) {
+    if (!adt_has_tunable(adt_offset, "apcie-phy-tunables")) {
         printf("pcie: No PHY tunables\n");
     } else if (tunables_apply_local(path, "apcie-phy-tunables", state->pcie_regs->phy_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-phy-tunables", path);
@@ -542,7 +570,10 @@ static int pcie_init_controller(int controller, const char *path)
         }
 
         if (state->pcie_regs->type == APCIE_T8030) {
-            if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables", state->phy_ip_base[phy])) {
+            if (!adt_has_tunable(adt_offset, "apcie-phy-ip-tunables")) {
+                printf("pcie: No PHY IP tunables\n");
+            } else if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables",
+                                                 state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", "apcie-phy-ip-tunables", path);
                 return -1;
             }
@@ -560,19 +591,26 @@ static int pcie_init_controller(int controller, const char *path)
             snprintf(auspma_prop, sizeof(auspma_prop), "apcie-phy-%d-ip-auspma-tunables", phy);
         }
 
-        if (adt_getprop(adt, adt_offset, "apcie-phy-ip-tunables", NULL)) {
+        if (adt_has_tunable(adt_offset, "apcie-phy-ip-tunables")) {
             if (tunables_apply_local_addr(path, "apcie-phy-ip-tunables", state->phy_ip_base[phy])) {
                 printf("pcie: Error applying apcie-phy-ip-tunables for %s\n", path);
                 return -1;
             }
         } else {
-            if (tunables_apply_local_addr(path, pll_prop, state->phy_ip_base[phy])) {
+            bool has_pll = adt_has_tunable(adt_offset, pll_prop);
+            bool has_auspma = adt_has_tunable(adt_offset, auspma_prop);
+
+            if (has_pll && tunables_apply_local_addr(path, pll_prop, state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", pll_prop, path);
                 return -1;
             }
-            if (tunables_apply_local_addr(path, auspma_prop, state->phy_ip_base[phy])) {
+            if (has_auspma &&
+                tunables_apply_local_addr(path, auspma_prop, state->phy_ip_base[phy])) {
                 printf("pcie: Error applying %s for %s\n", auspma_prop, path);
                 return -1;
+            }
+            if (!has_pll && !has_auspma) {
+                printf("pcie: No PHY IP tunables\n");
             }
         }
 
@@ -611,13 +649,18 @@ static int pcie_init_controller(int controller, const char *path)
         }
     }
 
-    /* AppleT803xPCIe::_enableRootComplex, after the PHY */
+    /* AppleT802xPCIe / AppleT803xPCIe::_enableRootComplex, after the PHY */
     if (state->pcie_regs->type == APCIE_T8030)
         clear32(state->rc_base + 0x34, 0x1);
 
     for (u32 port = 0; port < state->port_count; port++) {
         char bridge[64];
         int bridge_offset;
+
+        state->port_base[port] = 0;
+        state->port_ltssm_base[port] = 0;
+        state->port_phy_base[port] = 0;
+        state->port_intr2axi_base[port] = 0;
 
         /*
          * Initialize RC port.
@@ -643,40 +686,46 @@ static int pcie_init_controller(int controller, const char *path)
 
         printf("pcie: Initializing port %d\n", port);
 
-        if (adt_get_reg(adt, adt_path, "reg",
-                        port * port_reg_cnt + state->pcie_regs->shared_reg_count,
-                        &state->port_base[port], NULL)) {
-            printf("pcie: Error getting reg with index %d for %s\n",
-                   port * port_reg_cnt + state->pcie_regs->shared_reg_count, path);
+        u32 port_reg_base = port * port_reg_cnt + state->pcie_regs->shared_reg_count;
+
+        if (adt_get_reg(adt, adt_path, "reg", port_reg_base, &state->port_base[port], NULL)) {
+            printf("pcie: Error getting reg with index %u for %s\n", port_reg_base, path);
             return -1;
         }
 
-        if (adt_get_reg(adt, adt_path, "reg",
-                        port * port_reg_cnt + state->pcie_regs->shared_reg_count + 1,
-                        &state->port_ltssm_base[port], NULL)) {
-            printf("pcie: Error getting reg with index %d for %s\n",
-                   port * port_reg_cnt + state->pcie_regs->shared_reg_count + 1, path);
-            return -1;
-        }
-
-        if (adt_get_reg(adt, adt_path, "reg",
-                        port * port_reg_cnt + state->pcie_regs->shared_reg_count + 2,
-                        &state->port_phy_base[port], NULL)) {
-            printf("pcie: Error getting reg with index %d for %s\n",
-                   port * port_reg_cnt + state->pcie_regs->shared_reg_count + 2, path);
-            return -1;
-        }
-
-        if (port_reg_cnt >= 5) {
-            if (adt_get_reg(adt, adt_path, "reg",
-                            port * port_reg_cnt + state->pcie_regs->shared_reg_count + 4,
-                            &state->port_intr2axi_base[port], NULL)) {
-                printf("pcie: Error getting reg with index %d for %s\n",
-                       port * port_reg_cnt + state->pcie_regs->shared_reg_count + 4, path);
+        if (port_reg_cnt == 3) {
+            /*
+             * 3-reg-per-port layout (T8020, T8027):
+             *   +0: port config
+             *   +1: port PHY
+             *   +2: port PHY IP
+             * No LTSSM debug or Intr2AXI register window.
+             */
+            if (adt_get_reg(adt, adt_path, "reg", port_reg_base + 1, &state->port_phy_base[port],
+                            NULL)) {
+                printf("pcie: Error getting reg with index %u for %s\n", port_reg_base + 1, path);
                 return -1;
             }
         } else {
-            state->port_intr2axi_base[port] = 0;
+            if (adt_get_reg(adt, adt_path, "reg", port_reg_base + 1, &state->port_ltssm_base[port],
+                            NULL)) {
+                printf("pcie: Error getting reg with index %u for %s\n", port_reg_base + 1, path);
+                return -1;
+            }
+
+            if (adt_get_reg(adt, adt_path, "reg", port_reg_base + 2, &state->port_phy_base[port],
+                            NULL)) {
+                printf("pcie: Error getting reg with index %u for %s\n", port_reg_base + 2, path);
+                return -1;
+            }
+        }
+
+        if (port_reg_cnt >= 5) {
+            if (adt_get_reg(adt, adt_path, "reg", port_reg_base + 4,
+                            &state->port_intr2axi_base[port], NULL)) {
+                printf("pcie: Error getting reg with index %u for %s\n", port_reg_base + 4, path);
+                return -1;
+            }
         }
 
         if (state->pcie_regs->type == APCIE_T602X) {
@@ -733,7 +782,10 @@ static int pcie_init_controller(int controller, const char *path)
                 write32(state->port_base[port] + 0x83c, 0x0);
         }
 
-        if (tunables_apply_local_addr(bridge, "apcie-config-tunables", state->port_base[port])) {
+        if (!adt_has_tunable(bridge_offset, "apcie-config-tunables")) {
+            printf("pcie: No config tunables for %s\n", bridge);
+        } else if (tunables_apply_local_addr(bridge, "apcie-config-tunables",
+                                             state->port_base[port])) {
             printf("pcie: Error applying %s for %s\n", "apcie-config-tunables", bridge);
             return -1;
         }
@@ -815,15 +867,17 @@ static int pcie_init_controller(int controller, const char *path)
         /* Make Designware PCIe Core registers writable. */
         set32(config_base + DWC_DBI_RO_WR, DWC_DBI_RO_WR_EN);
 
-        if (tunables_apply_local_addr(bridge, "pcie-rc-tunables", config_base)) {
+        if (!adt_has_tunable(bridge_offset, "pcie-rc-tunables")) {
+            printf("pcie: No RC tunables for %s\n", bridge);
+        } else if (tunables_apply_local_addr(bridge, "pcie-rc-tunables", config_base)) {
             printf("pcie: Error applying %s for %s\n", "pcie-rc-tunables", bridge);
             return -1;
         }
-        /* T8020/T8030 Gen2 ports have no mandatory Gen3/Gen4 shadow sets. */
+        /* T8020/T8027/T8030 Gen2 ports have no mandatory Gen3/Gen4 shadow sets. */
         static const char *const shadow[] = {"pcie-rc-gen3-shadow-tunables",
                                              "pcie-rc-gen4-shadow-tunables"};
         for (int i = 0; i < 2; i++) {
-            if (!adt_getprop(adt, bridge_offset, shadow[i], NULL))
+            if (!adt_has_tunable(bridge_offset, shadow[i]))
                 continue;
             if (tunables_apply_local_addr(bridge, shadow[i], config_base)) {
                 printf("pcie: Error applying %s for %s\n", shadow[i], bridge);
@@ -935,6 +989,8 @@ int pcie_shutdown(void)
             continue;
 
         for (u32 port = 0; port < state->port_count; port++) {
+            if (!state->port_base[port])
+                continue;
             if (state->pcie_regs->type == APCIE_T602X)
                 clear32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
             else
