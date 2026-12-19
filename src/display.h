@@ -20,7 +20,5 @@ int display_configure(const char *config);
 void display_shutdown(dcp_shutdown_mode mode);
 const display_config_t *display_get_config(void);
 int display_get_vram(u64 *paddr, u64 *size);
-int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end);
-int display_get_bic_range(u64 vram_base, u64 vram_size, u64 *start, u64 *end);
 
 #endif
