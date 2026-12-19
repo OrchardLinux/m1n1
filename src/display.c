@@ -298,6 +298,16 @@ int display_get_bic_range(u64 vram_base, u64 vram_size, u64 *start, u64 *end)
     if (chip_id != T8015)
         return 0;
 
+    /*
+     * Only OLED panels keep compensation data; LCD panels have none. Of the A11 phones, only the
+     * iPhone X's ADT (d22, d221) has /defaults/bics-hw-partition-size; the iPhone 8 and 8 Plus
+     * (d20, d201, d21, d211; LCD) lack it. Without this check the BICS reads stop the start on the
+     * iPhone 8 Plus (d21), shown in a device test on 2026-12-19.
+     */
+    int defaults = adt_path_offset(adt, "/defaults");
+    if (defaults < 0 || !adt_getprop(adt, defaults, "bics-hw-partition-size", NULL))
+        return 0;
+
     int path[8];
     u64 adp, adp_size;
     if (adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
