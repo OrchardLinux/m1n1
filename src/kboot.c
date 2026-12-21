@@ -3129,14 +3129,22 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
     ADT_FOREACH_CHILD(adt, node)
     {
         const char *name = adt_get_name(adt, node);
-        if (strncmp(name, adt_prefix, adt_prefix_len))
+        const char *match = name;
+
+        /* The AP also drives I2C buses named smc-i2cN on the A12. */
+        if (!strcmp(adt_prefix, "i2c") && !strncmp(name, "smc-", 4))
+            match += 4;
+        if (strncmp(match, adt_prefix, adt_prefix_len))
             continue;
 
         /* Numbered (usb-drd0, usb-drd1, ...) or a single unnumbered node: the
            A13 ADT (N104) has just "usb-drd" */
-        if (name[adt_prefix_len] && (name[adt_prefix_len] < '0' || name[adt_prefix_len] > '9'))
+        char suffix = match[adt_prefix_len];
+        if (suffix && (suffix < '0' || suffix > '9'))
             continue;
 
+        if (acnt >= max_devs)
+            bail_cleanup("ADT: too many %s devices\n", adt_prefix);
         path[pp] = node;
         if (adt_get_reg(adt, path, "reg", regnum, &addrs[acnt++], NULL) < 0)
             bail_cleanup("Error getting /arm-io/%s regs\n", name);
