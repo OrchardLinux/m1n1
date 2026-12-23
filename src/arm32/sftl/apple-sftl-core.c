@@ -1251,6 +1251,13 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		bool gap = false;
 
 		block = pending[at];
+		/* A save names the previous save's block, which iOS can already
+		 * have erased and filled with data. That block holds no context;
+		 * the journal replays it. It stays reserved for the name check.
+		 */
+		if (sftl->geo->ios_replay &&
+		    (heads[block * SFTL_META] == 1 || heads[block * SFTL_META] == 2))
+			continue;
 		lanes = hweight16(sftl->lanes[block]);
 		pages = lanes * sftl->geo->pages;
 		if (!pages) {
