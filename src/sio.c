@@ -171,8 +171,9 @@ struct sio_data *sio_setup_fwdata(const char *adt_path)
      * shim records of 36 bytes, a QSPI slot after the audio one and a
      * power-gate word behind each (-1: none), and a QSPI device type. Its
      * own shim names are SPI, UART, AUDIO, QSPI, ...
+     * iOS 18.6.2 gives the A13 (T8030) the same firmware file.
      */
-    bool smartio2 = chip_id == T8020 || chip_id == T8027;
+    bool smartio2 = chip_id == T8020 || chip_id == T8027 || chip_id == T8030;
 
     for (int i = 0; i < (int)ARRAY_SIZE(copy_rules); i++) {
         struct copy_rule local_rule = copy_rules[i];
