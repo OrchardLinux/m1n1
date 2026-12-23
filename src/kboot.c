@@ -1093,6 +1093,46 @@ static int dt_set_charger_calibration(void)
 }
 
 /*
+ * The iPhone 7's Taptic Engine is driven by the Maggie FPGA, with the unit's
+ * calibration of its position sensor and its coefficients from the ADT's
+ * maggie-arc node. The kernel leaves the actuator off without both.
+ */
+static int dt_set_maggie(void)
+{
+    static const struct {
+        const char *adt, *fdt;
+    } props[] = {
+        {"maggie-calibration", "apple,maggie-calibration"},
+        {"maggie_coefficients", "apple,maggie-coefficients"},
+    };
+    const u8 *blobs[ARRAY_SIZE(props)];
+    u32 lens[ARRAY_SIZE(props)];
+
+    int node = fdt_node_offset_by_compatible(dt, -1, "apple,t8010-maggie");
+    if (node < 0)
+        return 0;
+
+    int anode = adt_path_offset(adt, "/arm-io/spi1/maggie-arc");
+    if (anode < 0) {
+        printf("ADT: maggie-arc not found\n");
+        return 0;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
+        blobs[i] = adt_getprop(adt, anode, props[i].adt, &lens[i]);
+        if (!blobs[i] || !lens[i] || (lens[i] >= 7 && !memcmp(blobs[i], "syscfg/", 7))) {
+            printf("ADT: %s missing or unresolved, not forwarded\n", props[i].adt);
+            return 0;
+        }
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(props); i++)
+        if (fdt_setprop(dt, node, props[i].fdt, blobs[i], lens[i]) < 0)
+            bail("FDT: failed to set %s\n", props[i].fdt);
+    return 0;
+}
+
+/*
  * The battery's charge-voltage limit. The ADT's gas-gauge node (below a UART
  * of arm-io, e.g. arm-io/uart5/gas-gauge) has vac-levels: 16-bit pairs of a
  * charge-voltage limit in mV and the cycle count up to which it applies,
@@ -3691,6 +3731,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_als())
         return -1;
     if (dt_set_charger_calibration())
+        return -1;
+    if (dt_set_maggie())
         return -1;
     if (dt_set_battery_vmax())
         return -1;
