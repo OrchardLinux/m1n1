@@ -74,6 +74,18 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 		return 0;
 	}
 	/*
+	 * iPhone 5 (N41) 16 GB, 12H321: the 64 GB P105 die (2088 blocks of
+	 * 128 MLC / 64 SLC pages, 12 block and 7 page bits) with two CAUs a
+	 * bus instead of eight (cau-bits 1), as the package reported them on
+	 * a live N41AP (2026-12-20).
+	 */
+	if (g.caus == 2 && g.cau_bits == 1 && g.blocks == 2088 &&
+	    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
+	    g.page_bits == 7) {
+		*geometry = g;
+		return 0;
+	}
+	/*
 	 * iPhone 5 (N42) SanDisk 1Xnm64GeX2, PPN 1.5.5: the P105 16 GB
 	 * address layout with 1056 instead of 1064 blocks per CAU (live
 	 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
