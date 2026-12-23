@@ -119,10 +119,26 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.equal_sequences = true, .ios_replay = true,
 };
 
+/*
+ * N41 16 GB with 12H321: the N42's FTL format on a package of 2088 blocks
+ * of 128 pages, two CAUs on each of two buses, as read on a live N41AP
+ * (2026-12-20): VFL headers on all four lanes in blocks 2086 and 2087
+ * (SLC), 2079 FTL superblocks of 2048 slots, the BFN area in 2079..2085.
+ */
+static const struct sftl_geometry sftl_16gb_n41 = {
+	.buses = 2, .caus = 2, .lanes = 4, .blocks = 2088, .pages = 128,
+	.subblocks = 2079, .vfl_pages = 64, .vfl_first = 2086,
+	.bootstrap = { 2087, 2086 }, .nr_bootstrap = 2,
+	.map_batch = 16,
+	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.equal_sequences = true, .ios_replay = true,
+};
+
 static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_64gb,
 	&sftl_16gb,
 	&sftl_16gb_n42,
+	&sftl_16gb_n41,
 };
 
 struct sftl_run {
