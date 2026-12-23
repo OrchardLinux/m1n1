@@ -3,6 +3,7 @@
 #include "adt.h"
 #include "malloc.h"
 #include "sart.h"
+#include "soc.h"
 #include "string.h"
 #include "utils.h"
 
@@ -11,6 +12,8 @@ struct sart_dev {
     u32 protected_entries;
     /* This is probably a bitfield but the exact meaning of each bit is unknown. */
     u32 flags_allow;
+    /* The step an entry's address and size go in. */
+    size_t granule;
 
     void (*get_entry)(sart_dev_t *sart, int index, u8 *flags, void **paddr, size_t *size);
     bool (*set_entry)(sart_dev_t *sart, int index, u8 flags, void *paddr, size_t size);
@@ -44,6 +47,21 @@ struct sart_dev {
 
 /* SARTv1 (A12): SARTv2 registers, fewer flag bits */
 #define APPLE_SART1_FLAGS_ALLOW 0x6f
+
+/*
+ * SARTv1 as the A13 lays it out: the same sart-version as the A12, but the
+ * address and size go in 16K steps, in narrower fields.
+ */
+#define APPLE_SART1_T8030_CONFIG(idx)       (0x00 + 4 * (idx))
+#define APPLE_SART1_T8030_CONFIG_FLAGS      GENMASK(30, 24)
+#define APPLE_SART1_T8030_CONFIG_SIZE       GENMASK(18, 2)
+#define APPLE_SART1_T8030_CONFIG_SIZE_SHIFT 14
+#define APPLE_SART1_T8030_CONFIG_SIZE_MAX   GENMASK(16, 0)
+
+#define APPLE_SART1_T8030_PADDR(idx)  (0x40 + 4 * (idx))
+#define APPLE_SART1_T8030_PADDR_VALUE GENMASK(23, 2)
+#define APPLE_SART1_T8030_PADDR_SHIFT 14
+#define APPLE_SART1_T8030_PADDR_MAX   GENMASK(21, 0)
 
 /* SARTv3 registers */
 #define APPLE_SART3_CONFIG(idx) (0x00 + 4 * (idx))
@@ -99,6 +117,47 @@ static bool sart0_set_entry(sart_dev_t *sart, int index, u8 flags, void *paddr_,
 
     write32(sart->base + APPLE_SART0_PADDR(index), paddr);
     write32(sart->base + APPLE_SART0_CONFIG(index), cfg);
+
+    return true;
+}
+
+static void sart1_t8030_get_entry(sart_dev_t *sart, int index, u8 *flags, void **paddr,
+                                 size_t *size)
+{
+    u32 cfg = read32(sart->base + APPLE_SART1_T8030_CONFIG(index));
+    u32 addr = read32(sart->base + APPLE_SART1_T8030_PADDR(index));
+
+    *flags = FIELD_GET(APPLE_SART1_T8030_CONFIG_FLAGS, cfg);
+    *size = (size_t)FIELD_GET(APPLE_SART1_T8030_CONFIG_SIZE, cfg)
+            << APPLE_SART1_T8030_CONFIG_SIZE_SHIFT;
+    *paddr = (void *)((u64)FIELD_GET(APPLE_SART1_T8030_PADDR_VALUE, addr)
+                      << APPLE_SART1_T8030_PADDR_SHIFT);
+}
+
+static bool sart1_t8030_set_entry(sart_dev_t *sart, int index, u8 flags, void *paddr_, size_t size)
+{
+    u32 cfg, addr;
+    u64 paddr = (u64)paddr_;
+
+    if (size & ((1 << APPLE_SART1_T8030_CONFIG_SIZE_SHIFT) - 1))
+        return false;
+    if (paddr & ((1 << APPLE_SART1_T8030_PADDR_SHIFT) - 1))
+        return false;
+
+    size >>= APPLE_SART1_T8030_CONFIG_SIZE_SHIFT;
+    paddr >>= APPLE_SART1_T8030_PADDR_SHIFT;
+
+    if (size > APPLE_SART1_T8030_CONFIG_SIZE_MAX)
+        return false;
+    if (paddr > APPLE_SART1_T8030_PADDR_MAX)
+        return false;
+
+    addr = FIELD_PREP(APPLE_SART1_T8030_PADDR_VALUE, paddr);
+    cfg = FIELD_PREP(APPLE_SART1_T8030_CONFIG_FLAGS, flags);
+    cfg |= FIELD_PREP(APPLE_SART1_T8030_CONFIG_SIZE, size);
+
+    write32(sart->base + APPLE_SART1_T8030_PADDR(index), addr);
+    write32(sart->base + APPLE_SART1_T8030_CONFIG(index), cfg);
 
     return true;
 }
@@ -226,6 +285,7 @@ sart_dev_t *sart_init(const char *adt_path)
         return NULL;
 
     sart->base = base;
+    sart->granule = SZ_4K;
 
     switch (*sart_version) {
         case 0:
@@ -235,11 +295,18 @@ sart_dev_t *sart_init(const char *adt_path)
             break;
         case 1:
             /*
-             * The A12 has SART2's registers. iBoot never writes all flag
-             * bits there: it leaves 0x6f on the entries for data buffers.
+             * The A12 has SART2's registers, the A13 its own 16K layout.
+             * iBoot never writes all flag bits on either: it leaves 0x6f on
+             * the entries for data buffers.
              */
-            sart->get_entry = sart2_get_entry;
-            sart->set_entry = sart2_set_entry;
+            if (chip_id == T8030) {
+                sart->get_entry = sart1_t8030_get_entry;
+                sart->set_entry = sart1_t8030_set_entry;
+                sart->granule = SZ_16K;
+            } else {
+                sart->get_entry = sart2_get_entry;
+                sart->set_entry = sart2_set_entry;
+            }
             sart->flags_allow = APPLE_SART1_FLAGS_ALLOW;
             break;
         case 2:
@@ -277,6 +344,11 @@ sart_dev_t *sart_init(const char *adt_path)
     }
 
     return sart;
+}
+
+size_t sart_granule(sart_dev_t *sart)
+{
+    return sart->granule;
 }
 
 void sart_free(sart_dev_t *sart)

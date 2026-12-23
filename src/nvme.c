@@ -51,6 +51,13 @@
 #define NVME_BOOT_STATUS    0x1300
 #define NVME_BOOT_STATUS_OK 0xde71ce55
 
+/*
+ * Probably a chicken bit: while it is set, the A13 fails every command with
+ * a zero PRP, including those that use no data.
+ */
+#define NVME_UNKNOWN_CTRL   0x24008
+#define NVME_PRP_NULL_CHECK BIT(11)
+
 #define NVME_LINEAR_SQ_CTRL    0x24908
 #define NVME_LINEAR_SQ_CTRL_EN BIT(0)
 
@@ -120,7 +127,13 @@ struct apple_nvmmu_tcb {
     u64 prp1;
     u64 prp2;
     u64 unk2[2];
-    u8 aes_iv[8];
+    union {
+        u8 aes_iv[8];
+        struct {
+            u32 cdw14;
+            u32 cdw15;
+        };
+    };
     u8 _aes_unk[64];
 };
 
@@ -135,6 +148,9 @@ struct nvme_queue {
     size_t cmdq_size;
 
     bool adminq;
+    /* A13: completions, commands and translation blocks in one allocation */
+    void *shared;
+    size_t shared_size;
 };
 
 static_assert(sizeof(struct nvme_command) == 64, "invalid nvme_command size");
@@ -151,6 +167,17 @@ static enum {
     NVME_T8103 = 4,
     NVME_T8132 = 5,
 } nvme_type;
+
+/*
+ * The A13 runs the A12's NVMMU and ring queues (NVME_T8020), with these
+ * differences, as Linux's apple_nvme_t8030_hw has them: its SART goes in 16K
+ * steps and filters each request's data as well, so entries are scarce; the
+ * translation block mirrors the command; a PRP null check must be cleared;
+ * and it takes no IO queue bases in MMIO.
+ */
+static bool nvme_t8030;
+/* A13: the 16K step the SART lets ANS write read data to, or NULL */
+static void *nvme_data_entry;
 
 static bool nvme_initialized = false;
 static u8 nvme_die;
@@ -192,6 +219,28 @@ static bool alloc_queue(struct nvme_queue *q, bool adminq)
 
     memset(q, 0, sizeof(*q));
 
+    if (nvme_t8030) {
+        /* one allocation, each part on a 16K step, so the queue takes one SART entry */
+        size_t cq_alloc = ALIGN_UP(nvme_queue_size * sizeof(*q->cqes), SZ_16K);
+        size_t sq_alloc = ALIGN_UP(cmdq_size, SZ_16K);
+        size_t tcb_alloc = ALIGN_UP(nvme_tcb_count() * sizeof(*q->tcbs), SZ_16K);
+
+        q->shared_size = cq_alloc + sq_alloc + tcb_alloc;
+        q->shared = memalign(SZ_16K, q->shared_size);
+        if (!q->shared)
+            return false;
+        memset(q->shared, 0, q->shared_size);
+
+        q->cqes = q->shared;
+        q->cmds = q->shared + cq_alloc;
+        q->tcbs = q->shared + cq_alloc + sq_alloc;
+        q->cq_head = 0;
+        q->cq_phase = 1;
+        q->adminq = adminq;
+        q->cmdq_size = cmdq_size;
+        return true;
+    }
+
     q->cmds = memalign(SZ_16K, cmdq_size);
     if (!q->cmds)
         return false;
@@ -225,19 +274,34 @@ free_cmds:
 
 static void free_queue(struct nvme_queue *q)
 {
+    if (q->shared) {
+        free(q->shared);
+        return;
+    }
     free(q->cmds);
     free(q->tcbs);
     free(q->cqes);
 }
 
-/* SART entries for a queue's memory, each rounded out to 4K. */
+/* SART entries for a queue's memory, each rounded out to 4K (A13: one 16K-step entry). */
 static bool nvme_sart_allow(struct nvme_queue *q)
 {
+    if (q->shared)
+        return sart_add_allowed_region(nvme_sart, q->shared, q->shared_size);
+
     return sart_add_allowed_region(nvme_sart, q->cmds, ALIGN_UP(q->cmdq_size, SZ_4K)) &&
            sart_add_allowed_region(nvme_sart, q->cqes,
                                    ALIGN_UP(nvme_queue_size * sizeof(*q->cqes), SZ_4K)) &&
            sart_add_allowed_region(nvme_sart, q->tcbs,
                                    ALIGN_UP(nvme_tcb_count() * sizeof(*q->tcbs), SZ_4K));
+}
+
+static void nvme_drop_data_entry(void)
+{
+    if (!nvme_data_entry)
+        return;
+    sart_remove_allowed_region(nvme_sart, nvme_data_entry, SZ_16K);
+    nvme_data_entry = NULL;
 }
 
 static void nvme_poll_syslog(void)
@@ -324,6 +388,38 @@ static u8 nvme_submit_command_t8020(struct nvme_queue *q, struct nvme_command *c
     struct nvme_command *queue_cmd = &q->cmds[slot];
     struct apple_nvmmu_tcb *tcb = &q->tcbs[slot];
 
+    if (nvme_t8030) {
+        /*
+         * The A13's block mirrors the command: its first word is the
+         * command's (opcode, flags with the DMA direction, tag), it takes
+         * CDW14/15 too, and writing that first word last publishes it.
+         */
+        u32 word0;
+
+        memcpy(queue_cmd, cmd, sizeof(*cmd));
+        queue_cmd->tag = tag;
+
+        *(volatile u32 *)tcb = 0;
+        memset((u8 *)tcb + sizeof(u32), 0, sizeof(*tcb) - sizeof(u32));
+        tcb->len = queue_cmd->cdw12 & 0xffff;
+        tcb->prp1 = queue_cmd->prp1;
+        tcb->prp2 = queue_cmd->prp2;
+        tcb->cdw14 = queue_cmd->cdw14;
+        tcb->cdw15 = queue_cmd->cdw15;
+
+        memcpy(&word0, queue_cmd, sizeof(word0));
+        word0 &= ~((u32)(NVMMU_TCB_DMA_FROM_DEVICE | NVMMU_TCB_DMA_TO_DEVICE) << 8);
+        if (queue_cmd->opcode & 1)
+            word0 |= NVMMU_TCB_DMA_TO_DEVICE << 8;
+        else
+            word0 |= NVMMU_TCB_DMA_FROM_DEVICE << 8;
+
+        dma_wmb();
+        *(volatile u32 *)tcb = word0;
+
+        goto ring;
+    }
+
     memcpy(queue_cmd, cmd, sizeof(*cmd));
     queue_cmd->tag = tag;
 
@@ -339,6 +435,7 @@ static u8 nvme_submit_command_t8020(struct nvme_queue *q, struct nvme_command *c
     tcb->prp1 = queue_cmd->prp1;
     tcb->prp2 = queue_cmd->prp2;
 
+ring:
     if (++q->sq_tail == nvme_queue_depth(q))
         q->sq_tail = 0;
 
@@ -487,6 +584,9 @@ bool nvme_init(void)
     else if (chip_id == T8020 || chip_id == T8027)
         // A12 and A12X/Z: the same ANS2 block, same register list.
         nvme_type = NVME_T8020;
+    else if (chip_id == T8030)
+        // A13: the A12's block with the differences noted at nvme_t8030.
+        nvme_type = NVME_T8020;
     else if (adt_get_property(adt, node, "nvme-secure-bar"))
         // M4+ generations have the nvme-secure-bar property and 10+ regs.
         // They use reg[3] for NVMMU registers and reg[9] for NVMe registers,
@@ -495,6 +595,8 @@ bool nvme_init(void)
     else
         // M1-M3 generations use reg[3] for both NVMMU and NVMe registers.
         nvme_type = NVME_T8103;
+
+    nvme_t8030 = chip_id == T8030;
 
     if (adt_get_reg(adt, adt_path, "reg", 3, &nvmmu_base, NULL) < 0) {
         printf("nvme: Error getting NVMMU base address.\n");
@@ -588,6 +690,9 @@ bool nvme_init(void)
         write64_lo_hi(nvmmu_base + NVMMU_IOSQ_BASE, (u64)ioq.tcbs);
     }
 
+    if (nvme_t8030)
+        clear32(nvme_base + NVME_UNKNOWN_CTRL, NVME_PRP_NULL_CHECK);
+
     if (nvme_type == NVME_T8020) {
         /* the NVMMU covers the whole tag space, the queues are rings */
         write32(nvme_base + NVME_MAX_PEND_CMDS_CTRL, (nvme_queue_size << 16) | nvme_queue_size);
@@ -645,7 +750,7 @@ bool nvme_init(void)
      * well, each written after its command; Create IO SQ fails while the
      * completion queue's is not set.
      */
-    if (nvme_type == NVME_T8020)
+    if (nvme_type == NVME_T8020 && !nvme_t8030)
         write64_lo_hi(nvme_base + NVME_IOQ_CQES, (u64)ioq.cqes);
 
     memset(&cmd, 0, sizeof(cmd));
@@ -659,7 +764,7 @@ bool nvme_init(void)
         printf("nvme: create sq command failed\n");
         goto out_delete_cq;
     }
-    if (nvme_type == NVME_T8020)
+    if (nvme_type == NVME_T8020 && !nvme_t8030)
         write64_lo_hi(nvme_base + NVME_IOQ_CMDS, (u64)ioq.cmds);
 
     if (nvme_type == NVME_T8132) {
@@ -768,6 +873,8 @@ void nvme_shutdown(void)
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete cq command failed\n");
 
+    nvme_drop_data_entry();
+
     if (!nvme_ctrl_shutdown())
         printf("nvme: timeout while waiting for controller shutdown\n");
     if (!nvme_ctrl_disable())
@@ -821,5 +928,22 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer)
     cmd.cdw11 = lba >> 32;
     cmd.cdw12 = 0; // #blocks, 0-based -> 1 block a 4096 bytes
 
+    if (!nvme_t8030)
+        return nvme_exec_command(&ioq, &cmd, NULL);
+
+    /*
+     * The A13's SART filters request data too: the buffer's 16K step needs
+     * an entry. It stays until a read lands in another step, since reads
+     * come block by block through the same buffer.
+     */
+    void *data = (void *)ALIGN_DOWN(buffer_addr, SZ_16K);
+    if (data != nvme_data_entry) {
+        nvme_drop_data_entry();
+        if (!sart_add_allowed_region(nvme_sart, data, SZ_16K)) {
+            printf("nvme: no SART entry for the read buffer\n");
+            return false;
+        }
+        nvme_data_entry = data;
+    }
     return nvme_exec_command(&ioq, &cmd, NULL);
 }
