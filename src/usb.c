@@ -488,6 +488,32 @@ static void usb_t8020_dart_setup(void)
         printf("usb: dart-usb flat map at 0x%lx failed\n", ram_base & 0xffffffff);
     else
         printf("usb: dart-usb stream 0 mapped for 32-bit DWC2 DMA\n");
+
+    /* The T8020 EHCI and OHCI also issue 32-bit DMA. Only prepare a host
+     * stream if the ADT assigns it to the corresponding controller. */
+    static const char *const mappers[] = {
+        [1] = "/arm-io/dart-usb/mapper-usbehci",
+        [2] = "/arm-io/dart-usb/mapper-usbohci",
+    };
+
+    for (u32 sid = 1; sid < ARRAY_SIZE(mappers); sid++) {
+        int node = adt_path_offset(adt, mappers[sid]);
+        u32 stream;
+
+        if (node < 0 || ADT_GETPROP(adt, node, "reg", &stream) < 0 || stream != sid)
+            continue;
+
+        dart_dev_t *host = dart_init_adt("/arm-io/dart-usb", 0, sid, false);
+        if (!host) {
+            printf("usb: dart-usb stream %u init failed\n", sid);
+            continue;
+        }
+
+        if (dart_map(host, ram_base & 0xffffffff, (void *)ram_base, mem_size_actual) < 0)
+            printf("usb: dart-usb stream %u flat map failed\n", sid);
+        else
+            printf("usb: dart-usb stream %u mapped for 32-bit host DMA\n", sid);
+    }
 }
 
 int usb_complex_init(struct usb_complex_config *config)
