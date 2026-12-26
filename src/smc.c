@@ -30,6 +30,8 @@
 
 #define SMC_NUM_IDS 16
 
+#define SMC_TIMEOUT_USEC 500000
+
 struct smc_dev {
     asc_dev_t *asc;
     rtkit_dev_t *rtkit;
@@ -63,8 +65,13 @@ static int smc_work(smc_dev_t *smc)
     int ret;
     struct rtkit_message msg;
 
-    while ((ret = rtkit_recv(smc->rtkit, &msg)) == 0)
-        ;
+    u64 timeout = timeout_calculate(SMC_TIMEOUT_USEC);
+    while ((ret = rtkit_recv(smc->rtkit, &msg)) == 0) {
+        if (timeout_expired(timeout)) {
+            printf("SMC: no answer\n");
+            return -1;
+        }
+    }
 
     if (ret < 0) {
         printf("SMC: rtkit_recv failed!\n");
@@ -100,8 +107,12 @@ static int smc_cmd(smc_dev_t *smc, u64 message)
     message |= FIELD_PREP(SMC_MSG_ID, id);
 
     smc_send(smc, message);
-    while (smc->outstanding[id])
-        smc_work(smc);
+    while (smc->outstanding[id]) {
+        if (smc_work(smc) < 0) {
+            smc->outstanding[id] = false;
+            return -1;
+        }
+    }
 
     u64 result = smc->ret[id];
     u32 ret = FIELD_GET(SMC_RESULT_RESULT, result);
@@ -197,4 +208,19 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
 
     return smc_cmd(smc, msg);
+}
+
+/* A key of up to four bytes, which the SMC puts into its answer. */
+int smc_read_u32(smc_dev_t *smc, u32 key, u32 *value)
+{
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_READ_KEY);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(*value));
+    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+
+    u8 id = smc->msgid & 0xF;
+    int ret = smc_cmd(smc, msg);
+    if (ret)
+        return ret;
+    *value = FIELD_GET(SMC_RESULT_VALUE, smc->ret[id]);
+    return 0;
 }
