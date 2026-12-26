@@ -9,6 +9,7 @@ typedef struct sart_dev sart_dev_t;
 
 sart_dev_t *sart_init(const char *adt_path);
 void sart_free(sart_dev_t *asc);
+size_t sart_granule(sart_dev_t *sart);
 
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
 bool sart_remove_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
