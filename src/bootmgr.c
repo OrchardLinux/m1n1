@@ -178,6 +178,16 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
         return -1;
     }
 
+    /*
+     * Before the work, not behind it: iBoot can leave the cores at a low clock
+     * (an iPhone 8's at about a quarter of what they do), and reading and
+     * unpacking the kernel is most of the time spent here.
+     */
+    static bool clocks_up;
+    if (!clocks_up)
+        cpufreq_init();
+    clocks_up = true;
+
     /* The kernel, initrd and DT are m1n1's now, past any limit the host set. */
     heapblock_set_limit(NULL);
 
@@ -213,7 +223,6 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
     if (files.initrd_size)
         kboot_set_initrd(files.initrd, files.initrd_size);
 
-    cpufreq_init();
     smp_start_secondaries();
     mitigations_perform();
 
