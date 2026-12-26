@@ -4,14 +4,18 @@
 
 #include "adt.h"
 #include "bootmgr.h"
+#include "buttons.h"
 #include "cpufreq.h"
 #include "fb.h"
 #include "heapblock.h"
 #include "kboot.h"
 #include "mitigations.h"
 #include "smp.h"
+#include "soc.h"
 #include "string.h"
 #include "utils.h"
+#include "wdt.h"
+#include "xnuboot.h"
 
 #include "tinf/tinf.h"
 
@@ -68,6 +72,29 @@ const char *bootmgr_board(void)
 
 int rust_boot_entry_load(const char *id, const char *devicetree, bool splash, u32 map_runs,
                          struct boot_files *files);
+
+/* The boot picker, rust/src/picker.rs */
+#define PICKER_START      1
+#define PICKER_RESTART    2
+#define PICKER_POLL_MSECS 10
+
+void *rust_picker_open(u32 width, u32 height, const char *apple, bool keys, bool held, bool failed);
+int rust_picker_poll(void *picker, u64 now, u32 keys);
+bool rust_picker_counting(const void *picker);
+bool rust_picker_entry(const void *picker, char *id, size_t size);
+void rust_picker_failed(void *picker);
+void rust_picker_free(void *picker);
+
+static void *picker;
+
+static void picker_close(void)
+{
+    if (!picker)
+        return;
+    rust_picker_free(picker);
+    picker = NULL;
+    buttons_shutdown();
+}
 
 /* Called from Rust: the entry's splash, pixels as b, g, r, 0, centred on black. */
 void bootmgr_paint_splash(const void *pixels, u32 width, u32 height)
@@ -131,8 +158,11 @@ static void *unpack_kernel(void *image, size_t size)
  * `id` is NULL.
  * Storage is shut down only once everything is loaded, so a failure before
  * that leaves it usable for another entry. Returns 0 when the kernel is set
- * up to run after the proxy reply, -1 with the reason on the console.
+ * up to run after the proxy reply, -1 with the reason on the console, or
+ * BOOT_FAILED_LATE if storage is shut down by then.
  */
+#define BOOT_FAILED_LATE -2
+
 int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
 {
     char id[MAX_NAME], devicetree[MAX_NAME];
@@ -174,10 +204,11 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
 #endif
 
     main_storage_shutdown();
+    buttons_shutdown(); /* the SMC is Linux's from here on */
 
     if (kboot_set_chosen("bootargs", files.options) < 0) {
         printf("bootmgr: could not set the boot arguments; storage is shut down\n");
-        return -1;
+        return BOOT_FAILED_LATE;
     }
     if (files.initrd_size)
         kboot_set_initrd(files.initrd, files.initrd_size);
@@ -188,27 +219,150 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
 
     if (kboot_prepare_dt(files.devicetree)) {
         printf("bootmgr: could not prepare the device tree; storage is shut down\n");
-        return -1;
+        return BOOT_FAILED_LATE;
     }
     printf("bootmgr: starting %s\n", id_arg ? id : "the default entry");
-    return kboot_boot(kernel);
+    int ret = kboot_boot(kernel);
+    if (ret)
+        return BOOT_FAILED_LATE;
+    picker_close();
+    return 0;
+}
+
+/* What the device's own system is called. */
+static const char *apple_system(void)
+{
+#ifndef __arm__
+    const char *model = adt_getprop(adt, 0, "model", NULL);
+
+    /* The A7 iPads end at iOS 12, before iPadOS */
+    if (model && !strncmp(model, "iPad", 4) && chip_id != S5L8960X)
+        return "iPadOS";
+#endif
+    return "iOS";
+}
+
+/* Called from Rust: the picker's column of the screen, pixels as b, g, r, 0. */
+void bootmgr_paint_picker(u32 x, u32 width, u32 height, const void *pixels)
+{
+    fb_blit(x, 0, width, height, (void *)pixels, width, PIX_FMT_XBGR);
+}
+
+/* A volume key is down, in two looks so that a glitch is not taken for one. */
+static bool volume_held(void)
+{
+    u32 keys = buttons_read();
+
+    mdelay(PICKER_POLL_MSECS);
+    return keys & buttons_read() & (BUTTON_VOLUP | BUTTON_VOLDOWN);
+}
+
+static bool picker_open(bool keys, bool held, bool failed)
+{
+    if (!fb.ptr || is_mac)
+        return false;
+
+    picker = rust_picker_open(fb.width, fb.height, apple_system(), keys, held, failed);
+    if (!picker)
+        return false;
+    printf("bootmgr: boot picker open%s%s\n", held ? ", a volume key is held" : "",
+           keys ? "" : ", without keys");
+    fb_set_active(false);
+    fb_fill(0, 0, fb.width, fb.height, int2rgb(0));
+    return true;
+}
+
+bool bootmgr_picking(void)
+{
+    return picker;
+}
+
+void bootmgr_close(void)
+{
+    if (!picker)
+        return;
+    picker_close();
+    fb_fill(0, 0, fb.width, fb.height, int2rgb(0));
+}
+
+bool bootmgr_poll(void)
+{
+    static u64 last;
+    char id[MAX_NAME];
+
+    if (!picker)
+        return false;
+    u64 now = ticks_to_msecs(get_ticks());
+    if (now - last < PICKER_POLL_MSECS)
+        return false;
+#ifdef __arm__
+    /* The start-up watchdog must not end a choice */
+    if (now / 1000 != last / 1000)
+        wdt_extend();
+#endif
+    last = now;
+
+    switch (rust_picker_poll(picker, now, buttons_read())) {
+        case PICKER_START:
+            break;
+        case PICKER_RESTART:
+            printf("bootmgr: restarting into %s\n", apple_system());
+            bootmgr_close();
+            main_storage_shutdown();
+            flush_and_reboot();
+        default:
+            return false;
+    }
+
+    int ret = -1;
+    fb_fill(0, 0, fb.width, fb.height, int2rgb(0));
+    if (rust_picker_entry(picker, id, sizeof(id)))
+        ret = bootmgr_start(id, NULL, 0);
+    if (!ret)
+        return true;
+
+    fb_fill(0, 0, fb.width, fb.height, int2rgb(0));
+    rust_picker_failed(picker);
+    rust_picker_poll(picker, now, 0);
+    if (ret == BOOT_FAILED_LATE)
+        picker_close(); /* the reason stays on the screen; only a host can go on */
+    return false;
 }
 
 /*
- * Boots the default entry with no host, as a boot loader does at power-on.
+ * Boots with no host, as a boot loader does at power-on: starts the default
+ * entry, or opens the boot picker if there is a reason to: a volume key is
+ * held, there are several Linux systems, or the default can't start. Once the
+ * picker waits for a choice this returns -1 as well, and the proxy polls it,
+ * so that the keys and a host can both start an entry.
  * On failure the reason is on the console, and the caller falls back to the
  * proxy with storage still up if it got that far, so a host can list the
  * entries and start another one.
  */
 int bootmgr_autoboot(void)
 {
-    printf("bootmgr: autoboot: starting the default entry\n");
+    printf("bootmgr: autoboot: looking for systems\n");
     if (!main_storage_init()) {
         printf("bootmgr: autoboot: main storage did not come up\n");
         return -1;
     }
-    if (bootmgr_start(NULL, NULL, 0) == 0)
+    bool keys = !is_mac && buttons_init();
+    if (picker_open(keys, keys && volume_held(), false)) {
+        while (rust_picker_counting(picker)) {
+            if (bootmgr_poll())
+                return 0;
+        }
+        return -1;
+    }
+    int ret = bootmgr_start(NULL, NULL, 0);
+    if (!ret)
         return 0;
+    /* With storage still up another system can be chosen */
+    if (ret != BOOT_FAILED_LATE && picker_open(keys, false, true)) {
+        bootmgr_poll();
+        return -1;
+    }
+    buttons_shutdown();
     printf("bootmgr: autoboot failed; waiting for a host (orchard launch --list)\n");
     return -1;
 }
@@ -228,6 +382,20 @@ int bootmgr_autoboot(void)
 {
     printf("bootmgr: not supported in this build\n");
     return -1;
+}
+
+bool bootmgr_picking(void)
+{
+    return false;
+}
+
+bool bootmgr_poll(void)
+{
+    return false;
+}
+
+void bootmgr_close(void)
+{
 }
 
 #endif

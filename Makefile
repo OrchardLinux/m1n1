@@ -137,6 +137,7 @@ OBJECTS := \
 	asc.o \
 	bootlogo_48.o bootlogo_128.o bootlogo_256.o \
 	bootmgr.o \
+	buttons.o \
 	chainload.o \
 	chainload_asm.o \
 	chickens.o \
@@ -233,7 +234,7 @@ rustfmt:
 rustfmt-check:
 	cd rust && cargo fmt --check
 
-build/$(RUST_LIB): src/../build/build_cfg.h rust/src/*.rs rust/src/gpu/*.rs rust/src/gpu/hw/*.rs rust/Cargo.toml rust/Cargo.lock
+build/$(RUST_LIB): src/../build/build_cfg.h rust/src/*.rs rust/src/gpu/*.rs rust/src/gpu/hw/*.rs font/bootpicker.ttf rust/Cargo.toml rust/Cargo.lock
 	$(QUIET)echo "  RS    $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"

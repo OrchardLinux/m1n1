@@ -15,6 +15,7 @@ void wdt_usb_enumerated(void);
 void wdt_usb_configured(void);
 void wdt_usb_opened(void);
 void wdt_handover(void);
+void wdt_extend(void);
 #endif
 
 #endif

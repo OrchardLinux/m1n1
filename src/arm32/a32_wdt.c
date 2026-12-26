@@ -148,7 +148,7 @@ void wdt_proxy_waiting(void)
 
 #define WDT_USB_DEBUG_SECS 120u
 
-static void wdt_usb_extend(void)
+void wdt_extend(void)
 {
     u64 base = wdt_regs();
 
@@ -160,19 +160,19 @@ static void wdt_usb_extend(void)
 void wdt_usb_enumerated(void)
 {
     a32_crumb_stage(CRUMB_USB_ENUM);
-    wdt_usb_extend();
+    wdt_extend();
 }
 
 void wdt_usb_configured(void)
 {
     a32_crumb_stage(CRUMB_USB_CONFIG);
-    wdt_usb_extend();
+    wdt_extend();
 }
 
 void wdt_usb_opened(void)
 {
     a32_crumb_stage(CRUMB_USB_OPEN);
-    wdt_usb_extend();
+    wdt_extend();
 }
 
 void wdt_proxy_connected(void)
