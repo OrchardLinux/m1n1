@@ -734,6 +734,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 return 1;
             reply->retval = -1;
             break;
+        /* 1 while the boot picker is open. Asking leaves it open; a memory write closes it. */
+        case P_BOOT_PICKING:
+            reply->retval = bootmgr_picking();
+            break;
 
         default:
             reply->status = S_BADCMD;

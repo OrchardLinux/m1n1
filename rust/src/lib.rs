@@ -25,6 +25,8 @@ pub mod gpt;
 pub mod gpu;
 #[cfg(all(feature = "chainload", any(target_arch = "arm", test)))]
 pub mod lwvm;
+#[cfg(feature = "chainload")]
+pub mod picker;
 pub mod print;
 #[cfg(feature = "chainload")]
 pub mod storage;

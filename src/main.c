@@ -7,6 +7,7 @@
 
 #include "adt.h"
 #include "aic.h"
+#include "bootmgr.h"
 #include "cpufreq.h"
 #include "display.h"
 #include "exception.h"
@@ -131,9 +132,10 @@ void run_actions(void)
         printf("Valid payload found\n");
         return;
     }
-    fb_set_active(true);
-
-    printf("No valid payload found\n");
+    if (!bootmgr_picking()) {
+        fb_set_active(true);
+        printf("No valid payload found\n");
+    }
 
 #ifndef BRINGUP
     if (!usb_up) {

@@ -92,6 +92,7 @@ SFTL_OBJECTS := $(patsubst %,arm32/sftl/%, \
 OBJECTS := \
 	adt.o \
 	bootmgr.o \
+	buttons.o \
 	bootlogo_48.o bootlogo_128.o bootlogo_256.o \
 	devicetree.o \
 	fb.o font.o font_retina.o \

@@ -194,6 +194,7 @@ typedef enum {
     P_BOOT_ENTRIES = 0x1500,
     P_BOOT_ENTRIES_FREE,
     P_BOOT_START,
+    P_BOOT_PICKING,
 } ProxyOp;
 
 #define S_OK     0

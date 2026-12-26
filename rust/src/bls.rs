@@ -29,6 +29,9 @@ pub const ROOT_ARM64: Uuid = uuid!("b921b045-1df0-41c3-af44-4c6f280d3fae");
 /// "Linux filesystem data" as Orchard's installer marks its LwVM partition.
 pub const ROOT_ARM: Uuid = uuid!("69dad710-2ce4-4e3c-b16c-21a1d49abed3");
 pub const LINUX_DATA: Uuid = uuid!("0fc63daf-8483-4772-8e79-3d69d8477de4");
+/// iOS's partitions: the APFS container, or HFS+ on older systems and LwVM disks.
+pub const APFS: Uuid = uuid!("7c3457ef-0000-11aa-aa11-00306543ecac");
+pub const HFS: Uuid = uuid!("48465300-0000-11aa-aa11-00306543ecac");
 /// A 32-bit ARM zImage, at offset 36
 const ZIMAGE_MAGIC: [u8; 4] = [0x18, 0x28, 0x6f, 0x01];
 
@@ -298,7 +301,17 @@ pub struct Listing {
     pub pattern: Option<String>,
     /// Why loader.conf could not be read; it is then ignored (console only).
     pub loader_problem: Option<String>,
+    /// The `timeout` of loader.conf, in seconds, `TIMEOUT_NEVER` or
+    /// `TIMEOUT_DISABLED`.
+    pub timeout: Option<u32>,
+    /// iOS's partitions are on the disk.
+    pub apple: bool,
 }
+
+/// loader.conf's `timeout menu-force`: wait for a choice.
+pub const TIMEOUT_NEVER: u32 = u32::MAX;
+/// No menu, whatever happens.
+pub const TIMEOUT_DISABLED: u32 = u32::MAX - 1;
 
 /// One character of a glob pattern at `p[pi]` (not `*`) against `c`: the index
 /// after it if it matches. ASCII case is ignored.
@@ -370,11 +383,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     }
 }
 
-/// The `default` pattern of a loader.conf: one key per line, `#` comments, the
-/// last `default` wins and a pair of quotes around the value goes, as in
-/// systemd-boot. Every other key is ignored.
-pub fn loader_default(text: &str) -> Option<String> {
-    let mut pattern = None;
+/// The value of `wanted` in a loader.conf: one key per line, `#` comments, the
+/// last one wins and a pair of quotes around the value goes, as in
+/// systemd-boot.
+fn loader_value(text: &str, wanted: &str) -> Option<String> {
+    let mut found = None;
     for line in text.lines() {
         let line = line.trim_matches([' ', '\t', '\r']);
         if line.starts_with('#') {
@@ -383,15 +396,31 @@ pub fn loader_default(text: &str) -> Option<String> {
         let (key, value) = line
             .split_once([' ', '\t'])
             .map_or((line, ""), |(k, v)| (k, v.trim_matches([' ', '\t'])));
-        if key == "default" {
+        if key == wanted {
             let value = value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
                 .unwrap_or(value);
-            pattern = (!value.is_empty()).then(|| value.to_string());
+            found = (!value.is_empty()).then(|| value.to_string());
         }
     }
-    pattern
+    found
+}
+
+/// The `default` pattern of a loader.conf.
+pub fn loader_default(text: &str) -> Option<String> {
+    loader_value(text, "default")
+}
+
+/// The `timeout` of a loader.conf: seconds, or systemd-boot's `menu-force`,
+/// `menu-hidden` and `menu-disabled` (the last two start the default at once).
+pub fn loader_timeout(text: &str) -> Option<u32> {
+    match loader_value(text, "timeout")?.as_str() {
+        "menu-force" => Some(TIMEOUT_NEVER),
+        "menu-hidden" => Some(0),
+        "menu-disabled" => Some(TIMEOUT_DISABLED),
+        seconds => seconds.parse().ok().map(|s: u32| s.min(999)),
+    }
 }
 
 /// The default entry, as systemd-boot picks it without EFI variables: the
@@ -498,7 +527,7 @@ where
 /// Opens the boot partition, reads and checks its entries in BLS order, picks
 /// the default and hands the listing to `then` along with the partition's root
 /// directory.
-fn with_entries<IO, F, R>(
+pub(crate) fn with_entries<IO, F, R>(
     open: F,
     devicetree: Wanted,
     then: impl FnOnce(&Dir<IO>, Listing) -> Result<R, String>,
@@ -525,7 +554,9 @@ where
     let mut boot = None;
     let mut boots = 0;
     let mut roots = Vec::new();
+    let mut apple = false;
     for part in disk_partitions(&open)? {
+        apple |= matches!(part.kind, APFS | HFS);
         if part.kind == XBOOTLDR {
             // m1n1 reads the boot partition, so it has to be one range
             if let Some(first) = part.first {
@@ -551,15 +582,17 @@ where
     let fs = FileSystem::new(open(boot.0, Some(boot.1)), opts)
         .map_err(|_| "Boot partition has no FAT file system".to_string())?;
     let root_dir = fs.root_dir();
-    let (pattern, loader_problem) = match read_loader_conf(&root_dir) {
-        Ok(pattern) => (pattern, None),
-        Err(problem) => (None, Some(problem)),
+    let (loader_conf, loader_problem) = match read_loader_conf(&root_dir) {
+        Ok(text) => (text, None),
+        Err(problem) => (String::new(), Some(problem)),
     };
     let mut listing = Listing {
         entries: Vec::new(),
         default: None,
-        pattern,
+        pattern: loader_default(&loader_conf),
         loader_problem,
+        timeout: loader_timeout(&loader_conf),
+        apple,
     };
     let dir = match root_dir.open_dir(ENTRIES_DIR) {
         Ok(dir) => dir,
@@ -616,21 +649,20 @@ where
     then(&root_dir, listing)
 }
 
-/// The `default` pattern of loader.conf; none if there is no loader.conf.
-fn read_loader_conf<IO: ReadWriteSeek>(dir: &Dir<IO>) -> Result<Option<String>, String> {
+/// The text of loader.conf; empty if there is none.
+fn read_loader_conf<IO: ReadWriteSeek>(dir: &Dir<IO>) -> Result<String, String> {
     let size = match dir.open_file(LOADER_CONF) {
         Ok(mut file) => file
             .seek(SeekFrom::End(0))
             .map_err(|_| format!("{}: read error", LOADER_CONF))?,
-        Err(fatfs::Error::NotFound) => return Ok(None),
+        Err(fatfs::Error::NotFound) => return Ok(String::new()),
         Err(err) => return Err(fs_error(LOADER_CONF, err)),
     };
     if size > MAX_ENTRY_FILE {
         return Err(format!("{}: too large", LOADER_CONF));
     }
     let data = read_file(dir, LOADER_CONF, size as usize)?;
-    let text = String::from_utf8(data).map_err(|_| format!("{}: not UTF-8", LOADER_CONF))?;
-    Ok(loader_default(&text))
+    String::from_utf8(data).map_err(|_| format!("{}: not UTF-8", LOADER_CONF))
 }
 
 /// An entry's files in memory, as `P_BOOT_START` needs them.
@@ -659,7 +691,7 @@ pub const SPLASH_MAGIC: &[u8; 4] = b"OSPL";
 
 /// Reads the entry's splash (`splash` next to its kernel): `OSPL`, width and
 /// height as little-endian u32, then the pixels as b, g, r, 0.
-fn read_splash<IO: ReadWriteSeek>(
+pub(crate) fn read_splash<IO: ReadWriteSeek>(
     dir: &Dir<IO>,
     linux: &str,
 ) -> Result<(Vec<u8>, u32, u32), String> {
@@ -774,7 +806,8 @@ where
     })
 }
 
-type Dir<'a, IO> = fatfs::Dir<'a, IO, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
+pub(crate) type Dir<'a, IO> =
+    fatfs::Dir<'a, IO, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
 
 fn read_file<IO: ReadWriteSeek>(dir: &Dir<IO>, path: &str, size: usize) -> Result<Vec<u8>, String> {
     let mut file = dir.open_file(path).map_err(|e| fs_error(path, e))?;
@@ -984,7 +1017,7 @@ fn log(listing: &Result<Listing, String>) {
 
 /// The DTB to check entries against: the file name `devicetree` if it isn't
 /// NULL, else the board m1n1 runs on.
-unsafe fn wanted<'a>(devicetree: *const c_char) -> Wanted<'a> {
+pub(crate) unsafe fn wanted<'a>(devicetree: *const c_char) -> Wanted<'a> {
     let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_str().ok();
     if !devicetree.is_null() {
         return text(devicetree).map_or(Wanted::Any, Wanted::File);
@@ -996,7 +1029,7 @@ unsafe fn wanted<'a>(devicetree: *const c_char) -> Wanted<'a> {
     }
 }
 
-fn open_main_storage(lba: u64, blocks: Option<u64>) -> storage::MainStorage {
+pub(crate) fn open_main_storage(lba: u64, blocks: Option<u64>) -> storage::MainStorage {
     match blocks {
         Some(blocks) => storage::MainStorage::bounded(lba, blocks),
         None => storage::MainStorage::new(lba),
@@ -1184,16 +1217,16 @@ pub unsafe extern "C" fn rust_free_boot_entries(data: *mut c_void, size: c_size_
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloc::rc::Rc;
     use core::cell::RefCell;
     use fatfs::{FatType, FormatVolumeOptions, Write};
 
-    const BLOCK: u64 = 4096;
+    pub(crate) const BLOCK: u64 = 4096;
     const BOOT_LBA: u64 = 16;
     const BOOT_BLOCKS: u64 = 10240; // 40 MiB: FAT32 with 512-byte clusters
-    const ROOT: &str = "4d6c1a2b-0000-4000-8000-000000000001";
+    pub(crate) const ROOT: &str = "4d6c1a2b-0000-4000-8000-000000000001";
 
     #[test]
     fn boot_evidence_has_stable_chosen_names_and_decimal_values() {
@@ -1279,7 +1312,7 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct Mem {
+    pub(crate) struct Mem {
         disk: Rc<RefCell<Vec<u8>>>,
         base: u64,
         limit: Option<u64>,
@@ -1341,7 +1374,7 @@ mod tests {
         }
     }
 
-    fn open_mem(disk: &Rc<RefCell<Vec<u8>>>, lba: u64, blocks: Option<u64>) -> Mem {
+    pub(crate) fn open_mem(disk: &Rc<RefCell<Vec<u8>>>, lba: u64, blocks: Option<u64>) -> Mem {
         Mem {
             disk: disk.clone(),
             base: lba * BLOCK,
@@ -1350,7 +1383,14 @@ mod tests {
         }
     }
 
-    fn gpt_entry(disk: &mut [u8], index: usize, kind: Uuid, id: Uuid, first: u64, last: u64) {
+    pub(crate) fn gpt_entry(
+        disk: &mut [u8],
+        index: usize,
+        kind: Uuid,
+        id: Uuid,
+        first: u64,
+        last: u64,
+    ) {
         let at = 2 * BLOCK as usize + index * 128;
         disk[at..at + 16].copy_from_slice(&kind.to_bytes_le());
         disk[at + 16..at + 32].copy_from_slice(&id.to_bytes_le());
@@ -1359,7 +1399,7 @@ mod tests {
     }
 
     /// A disk with a GPT (XBOOTLDR + one arm64 root), a FAT32 boot partition and `files`.
-    fn disk(files: &[(&str, &[u8])], extra_boot: bool) -> Rc<RefCell<Vec<u8>>> {
+    pub(crate) fn disk(files: &[(&str, &[u8])], extra_boot: bool) -> Rc<RefCell<Vec<u8>>> {
         let blocks = BOOT_LBA + BOOT_BLOCKS + 16;
         let mut raw = vec![0u8; (blocks * BLOCK) as usize];
         let hdr = BLOCK as usize;
@@ -1439,7 +1479,7 @@ mod tests {
         )
     }
 
-    fn image() -> Vec<u8> {
+    pub(crate) fn image() -> Vec<u8> {
         let mut img = vec![0u8; 128];
         img[56..60].copy_from_slice(b"ARM\x64");
         img
@@ -1453,7 +1493,7 @@ mod tests {
 
     const DTB: &[u8] = &[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 0];
 
-    fn entry_text(title: &str, version: &str) -> String {
+    pub(crate) fn entry_text(title: &str, version: &str) -> String {
         format!(
             "# Orchard\ntitle {}\nversion {}\nsort-key omarchy\nlinux /tok/{v}/linux\n\
              initrd /tok/{v}/initrd\ndevicetree /tok/{v}/t8010-j71b.dtb\n\

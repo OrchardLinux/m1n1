@@ -2,6 +2,7 @@
 
 #include "uartproxy.h"
 #include "assert.h"
+#include "bootmgr.h"
 #include "exception.h"
 #include "iodev.h"
 #include "proxy.h"
@@ -167,8 +168,11 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                     }
                 }
                 iodev++;
-                if (iodev == IODEV_MAX)
+                if (iodev == IODEV_MAX) {
                     iodev = 0;
+                    if (bootmgr_poll())
+                        return 1;
+                }
             }
         } else {
             // Stick to the current iodev for exceptions
@@ -239,6 +243,7 @@ int uartproxy_run(struct uartproxy_msg_start *start)
                 reply.mreply.dchecksum = checksum_val;
                 break;
             case REQ_MEMWRITE:
+                bootmgr_close();
                 exc_count = 0;
                 exc_guard = GUARD_SKIP;
                 if (request.mrequest.size != 0) {
