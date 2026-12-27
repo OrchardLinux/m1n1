@@ -391,16 +391,37 @@ bool main_storage_read(u64 lba, u64 *bfr)
     }
 }
 
+/* How many blocks one command reads. */
+u32 main_storage_max_blocks(void)
+{
+    switch (storage_type) {
+        case STORAGE_TYPE_ANS23:
+            return nvme_max_blocks();
+        case STORAGE_TYPE_APCIE:
+            return apcie_nvme_max_blocks();
+        default:
+            return 1;
+    }
+}
+
+static bool main_storage_read_chunk(u64 lba, u32 count, void *bfr)
+{
+    if (count > 1 && storage_type == STORAGE_TYPE_ANS23)
+        return nvme_read_blocks(1, lba, count, bfr);
+    if (count > 1 && storage_type == STORAGE_TYPE_APCIE)
+        return apcie_nvme_read_blocks(lba, count, bfr);
+    return main_storage_read(lba, bfr);
+}
+
 /* count contiguous blocks; one command per chunk where the backend can */
 bool main_storage_read_blocks(u64 lba, u32 count, void *bfr)
 {
-    u32 chunk = storage_type == STORAGE_TYPE_APCIE ? apcie_nvme_max_blocks() : 1;
+    u32 chunk = main_storage_max_blocks();
     u8 *out = bfr;
 
     while (count) {
         u32 n = count < chunk ? count : chunk;
-        bool ok = n > 1 ? apcie_nvme_read_blocks(lba, n, out) : main_storage_read(lba, (u64 *)out);
-        if (!ok)
+        if (!main_storage_read_chunk(lba, n, out))
             return false;
         lba += n;
         out += (u64)n * SZ_4K;

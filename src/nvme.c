@@ -908,12 +908,21 @@ bool nvme_flush(u32 nsid)
     return nvme_exec_command(&ioq, &cmd, NULL);
 }
 
-bool nvme_read(u32 nsid, u64 lba, void *buffer)
+/* The most blocks one command may read. */
+u32 nvme_max_blocks(void)
 {
+    /* The A13's SART lets a request reach a single 16K step only, and no list of pages. */
+    return nvme_t8030 ? 1 : NVME_READ_MAX_BLOCKS;
+}
+
+bool nvme_read_blocks(u32 nsid, u64 lba, u32 count, void *buffer)
+{
+    /* The addresses of a command's second and later blocks, when it has more than two. */
+    static u64 prp_list[NVME_READ_MAX_BLOCKS] ALIGNED(SZ_4K);
     struct nvme_command cmd;
     u64 buffer_addr = (u64)buffer;
 
-    if (!nvme_initialized)
+    if (!nvme_initialized || !count || count > nvme_max_blocks())
         return false;
 
     /* no need for 16K alignment here since the NVME page size is 4k */
@@ -924,9 +933,16 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer)
     cmd.opcode = NVME_CMD_READ;
     cmd.nsid = nsid;
     cmd.prp1 = (u64)buffer_addr;
+    if (count == 2) {
+        cmd.prp2 = buffer_addr + SZ_4K;
+    } else if (count > 2) {
+        for (u32 i = 1; i < count; i++)
+            prp_list[i - 1] = buffer_addr + (u64)i * SZ_4K;
+        cmd.prp2 = (u64)prp_list; /* the submit's barrier covers it */
+    }
     cmd.cdw10 = lba;
     cmd.cdw11 = lba >> 32;
-    cmd.cdw12 = 0; // #blocks, 0-based -> 1 block a 4096 bytes
+    cmd.cdw12 = count - 1; // #blocks of 4096 bytes, 0-based
 
     if (!nvme_t8030)
         return nvme_exec_command(&ioq, &cmd, NULL);
@@ -946,4 +962,9 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer)
         nvme_data_entry = data;
     }
     return nvme_exec_command(&ioq, &cmd, NULL);
+}
+
+bool nvme_read(u32 nsid, u64 lba, void *buffer)
+{
+    return nvme_read_blocks(nsid, lba, 1, buffer);
 }
