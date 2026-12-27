@@ -104,6 +104,66 @@ static void fb_move_font_row(u32 dst, u32 src)
     fb_clear_font_row(src);
 }
 
+/*
+ * The A11 to A13 boot with a 10-bit framebuffer in Apple's extended range, in
+ * which 384 is black and 895 is white, and which the display pipe takes as
+ * linear light: 384 + 511 * EOTF(v / 255) for an sRGB value v. Linux converts
+ * the same way (apple,extended-range-linear, drm_format_helper.c).
+ */
+static const u16 srgb_to_linear[256] = {
+    384, 384, 384, 384, 385, 385, 385, 385, 385, 385, 386, 386, 386, 386, 386, 386, 387, 387, 387,
+    387, 388, 388, 388, 388, 389, 389, 389, 390, 390, 390, 391, 391, 391, 392, 392, 393, 393, 393,
+    394, 394, 395, 395, 396, 396, 397, 397, 398, 399, 399, 400, 400, 401, 402, 402, 403, 404, 404,
+    405, 406, 406, 407, 408, 409, 409, 410, 411, 412, 413, 414, 414, 415, 416, 417, 418, 419, 420,
+    421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 432, 433, 434, 435, 436, 437, 439, 440, 441,
+    442, 444, 445, 446, 448, 449, 450, 452, 453, 455, 456, 458, 459, 461, 462, 464, 465, 467, 468,
+    470, 472, 473, 475, 477, 478, 480, 482, 483, 485, 487, 489, 491, 492, 494, 496, 498, 500, 502,
+    504, 506, 508, 510, 512, 514, 516, 518, 520, 522, 524, 527, 529, 531, 533, 535, 538, 540, 542,
+    544, 547, 549, 551, 554, 556, 559, 561, 564, 566, 569, 571, 574, 576, 579, 581, 584, 587, 589,
+    592, 595, 598, 600, 603, 606, 609, 611, 614, 617, 620, 623, 626, 629, 632, 635, 638, 641, 644,
+    647, 650, 653, 657, 660, 663, 666, 669, 673, 676, 679, 682, 686, 689, 693, 696, 699, 703, 706,
+    710, 713, 717, 720, 724, 728, 731, 735, 739, 742, 746, 750, 753, 757, 761, 765, 769, 773, 777,
+    780, 784, 788, 792, 796, 800, 804, 809, 813, 817, 821, 825, 829, 833, 838, 842, 846, 851, 855,
+    859, 864, 868, 873, 877, 881, 886, 890, 895,
+};
+
+static bool fb_linear;
+
+static bool fb_is_linear(void)
+{
+    if ((cur_boot_args.video.depth & 0xff) != 30)
+        return false;
+
+    return chip_id == T8015 || chip_id == T8020 || chip_id == T8030;
+}
+
+static inline u32 rgb2pixel_linear(rgb_t c)
+{
+    return srgb_to_linear[c.b] | (srgb_to_linear[c.g] << 10) | (srgb_to_linear[c.r] << 20);
+}
+
+/* The brightest sRGB value that is stored as v or less. */
+static u8 linear2srgb(u32 v)
+{
+    u32 low = 0, high = 255;
+
+    while (low < high) {
+        u32 mid = (low + high + 1) / 2;
+        if (srgb_to_linear[mid] <= v)
+            low = mid;
+        else
+            high = mid - 1;
+    }
+    /* The darkest values share a step; black stays black. */
+    return srgb_to_linear[low] == srgb_to_linear[0] ? 0 : low;
+}
+
+static inline rgb_t pixel2rgb_linear(u32 c)
+{
+    return (rgb_t){linear2srgb((c >> 20) & 0x3ff), linear2srgb((c >> 10) & 0x3ff),
+                   linear2srgb(c & 0x3ff)};
+}
+
 static inline u32 rgb2pixel_30(rgb_t c)
 {
     return (c.b << 2) | (c.g << 12) | (c.r << 22);
@@ -128,6 +188,8 @@ static inline u32 rgb2pixel(rgb_t c)
 {
     if ((cur_boot_args.video.depth & 0xff) == 32) {
         return rgb2pixel_24(c);
+    } else if (fb_linear) {
+        return rgb2pixel_linear(c);
     } else {
         return rgb2pixel_30(c);
     }
@@ -137,6 +199,8 @@ static inline rgb_t pixel2rgb(u32 c)
 {
     if ((cur_boot_args.video.depth & 0xff) == 32) {
         return pixel2rgb_24(c);
+    } else if (fb_linear) {
+        return pixel2rgb_linear(c);
     } else {
         return pixel2rgb_30(c);
     }
@@ -431,6 +495,7 @@ void fb_init(bool clear)
     fb.width = cur_boot_args.video.width;
     fb.height = cur_boot_args.video.height;
     fb.depth = cur_boot_args.video.depth & FB_DEPTH_MASK;
+    fb_linear = fb_is_linear();
     fb.size = cur_boot_args.video.stride * cur_boot_args.video.height;
     printf("fb init: %dx%d (%d) [s=%d] @%p\n", fb.width, fb.height, fb.depth, fb.stride, fb.hwptr);
 
