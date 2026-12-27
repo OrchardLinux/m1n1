@@ -1069,6 +1069,11 @@ bool main_storage_read(u64 lba, u64 *bfr)
 	return !ret;
 }
 
+u32 main_storage_max_blocks(void)
+{
+	return 1;
+}
+
 bool main_storage_read_blocks(u64 lba, u32 count, void *bfr)
 {
 	u8 *out = bfr;
