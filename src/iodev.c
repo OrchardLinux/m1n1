@@ -152,6 +152,27 @@ void iodev_unlock(iodev_id_t id)
         spin_unlock(&iodevs[id]->lock);
 }
 
+/*
+ * Console output waits for a slow device only when somebody may be debugging:
+ * at 115200 baud the log of one quiet boot takes half a second. What the device
+ * does not take stays in the console buffer for the next write, and
+ * iodev_console_flush() (a panic, a reboot) waits for all of it.
+ */
+static ssize_t iodev_console_device_write(iodev_id_t id, const void *buf, size_t length)
+{
+#ifdef QUIET_BOOT
+    if (iodevs[id]->ops->write_nowait) {
+        if (mmu_active())
+            spin_lock(&iodevs[id]->lock);
+        ssize_t ret = iodevs[id]->ops->write_nowait(iodevs[id]->opaque, buf, length);
+        if (mmu_active())
+            spin_unlock(&iodevs[id]->lock);
+        return ret;
+    }
+#endif
+    return iodev_write(id, buf, length);
+}
+
 int in_iodev = 0;
 
 static DECLARE_SPINLOCK(console_lock);
@@ -214,7 +235,7 @@ void iodev_console_write(const void *buf, size_t length)
             size_t block = min(con_wp - con_rp[id], CONSOLE_BUFFER_SIZE - buf_rp);
 
             dprintf("  write buf %d\n", block);
-            ssize_t ret = iodev_write(id, &con_buf[buf_rp], block);
+            ssize_t ret = iodev_console_device_write(id, &con_buf[buf_rp], block);
 
             if (ret <= 0)
                 goto next_dev;
@@ -227,7 +248,7 @@ void iodev_console_write(const void *buf, size_t length)
 
         // Write the current buffer
         while (wrote < length) {
-            ssize_t ret = iodev_write(id, p, length - wrote);
+            ssize_t ret = iodev_console_device_write(id, p, length - wrote);
 
             if (ret <= 0)
                 goto next_dev;
@@ -310,6 +331,19 @@ void iodev_console_flush(void)
             continue;
         if (!(iodevs[id]->usage & USAGE_CONSOLE))
             continue;
+
+        if (iodevs[id]->ops->write_nowait) {
+            if (con_wp > CONSOLE_BUFFER_SIZE)
+                con_rp[id] = max(con_wp - CONSOLE_BUFFER_SIZE, con_rp[id]);
+            while (con_rp[id] < con_wp) {
+                size_t buf_rp = con_rp[id] % CONSOLE_BUFFER_SIZE;
+                size_t block = min(con_wp - con_rp[id], CONSOLE_BUFFER_SIZE - buf_rp);
+                ssize_t ret = iodev_write(id, &con_buf[buf_rp], block);
+                if (ret <= 0)
+                    break;
+                con_rp[id] += ret;
+            }
+        }
 
         iodev_flush(id);
     }

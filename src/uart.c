@@ -226,11 +226,27 @@ static ssize_t uart_iodev_write(void *opaque, const void *buf, size_t len)
     return len;
 }
 
+static ssize_t uart_iodev_write_nowait(void *opaque, const void *buf, size_t len)
+{
+    UNUSED(opaque);
+    const u8 *p = buf;
+    size_t sent = 0;
+
+    if (!uart_base)
+        return len;
+
+    while (sent < len && (read32(uart_base + UTRSTAT) & UTRSTAT_TXBE))
+        write32(uart_base + UTXH, p[sent++]);
+
+    return sent;
+}
+
 static struct iodev_ops iodev_uart_ops = {
     .can_read = uart_iodev_can_read,
     .can_write = uart_iodev_can_write,
     .read = uart_iodev_read,
     .write = uart_iodev_write,
+    .write_nowait = uart_iodev_write_nowait,
 };
 
 struct iodev iodev_uart = {

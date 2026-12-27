@@ -241,7 +241,9 @@ void m1n1_main(void)
     fb_shutdown(next_stage.restore_logo);
 #endif
     printf("Vectoring to next stage...\n");
+#ifndef QUIET_BOOT
     iodev_console_flush();
+#endif
 
     mmu_shutdown();
     l2cache_shutdown();
