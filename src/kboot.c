@@ -506,13 +506,27 @@ static int dt_set_memory(void)
     // Without a DCP nothing uses the part of /vram behind what the boot layer scans out (the
     // framebuffer and any further planes) but the panel's compensation data on the A11. iBoot sizes
     // /vram for several screens, and iOS hands the rest to its allocator as ordinary memory.
-    u64 vram_base, vram_size, scanout_end, bic_start, bic_end;
+    u64 vram_base, vram_size, scanout_end, fb_size, bic_start, bic_end;
     if (!display_get_config() && !display_get_vram(&vram_base, &vram_size) &&
-        !display_get_scanout_end(vram_base, vram_size, &scanout_end) &&
+        !display_get_scanout_end(vram_base, vram_size, &scanout_end, &fb_size) &&
         !display_get_bic_range(vram_base, vram_size, &bic_start, &bic_end)) {
         u64 tail_start = ALIGN_UP(scanout_end, get_page_size());
         u64 tail_end = ALIGN_DOWN(vram_base + vram_size, get_page_size());
         u64 parts[2][2] = {{tail_start, tail_end}, {0, 0}};
+
+        // Keep the resource handed to the display driver consistent with the
+        // planes withheld from RAM. Leave cropped framebuffers alone.
+        if (fb_size > cur_boot_args.video.stride * cur_boot_args.video.height) {
+            int fb = fdt_path_offset(dt, "/chosen/framebuffer");
+            int len;
+            const fdt64_t *reg = fb < 0 ? NULL : fdt_getprop(dt, fb, "reg", &len);
+            if (reg && len == 2 * sizeof(*reg) && fdt64_ld(reg) == vram_base &&
+                fdt64_ld(reg + 1) == cur_boot_args.video.stride * cur_boot_args.video.height) {
+                u64 expanded[2] = {cpu_to_fdt64(vram_base), cpu_to_fdt64(fb_size)};
+                if (fdt_setprop_inplace(dt, fb, "reg", expanded, sizeof(expanded)))
+                    bail("FDT: couldn't extend framebuffer over boot planes\n");
+            }
+        }
 
         // Leave out the pages the compensation data touches, splitting the tail around them
         if (bic_start < bic_end) {

@@ -204,15 +204,17 @@ int display_get_vram(u64 *paddr, u64 *size)
  * Where the layer's registers are not known, that is the boot framebuffer. Returns -1 if the
  * pipe may read more of /vram than can be told, so none of it may be handed out.
  */
-int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end)
+int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end, u64 *fb_size)
 {
     u64 fb_base = cur_boot_args.video.base;
     u64 height = cur_boot_args.video.height;
     u32 base_reg, stride_reg;
 
-    *end = fb_base + cur_boot_args.video.stride * height;
+    *fb_size = cur_boot_args.video.stride * height;
+    *end = fb_base + *fb_size;
 
     switch (chip_id) {
+        case S8001:
         case T8010:
             // ADP_BASE / ADP_STRIDE, as Orchard's Linux drivers/gpu/drm/adbe reads them
             base_reg = 0x4030;
@@ -255,6 +257,13 @@ int display_get_scanout_end(u64 vram_base, u64 vram_size, u64 *end)
         u64 stride = read32(adp + stride_reg + 4 * p) & ~ADP_TAG_MASK;
         // A plane may be subsampled; assume it has as many lines as the framebuffer.
         u64 plane_end = base + stride * height;
+
+        // Only expose the contiguous low bits of a known split layer to the OS.
+        // A stale plane register must never enlarge the framebuffer resource.
+        if (p == 1 && base_reg == 0x4030 && read32(adp + 0x402c) == 0x036e4001 &&
+            base == fb_base + *fb_size && stride >= cur_boot_args.video.width &&
+            stride <= cur_boot_args.video.stride && plane_end - fb_base <= vram_size)
+            *fb_size = plane_end - fb_base;
 
         // Unused, or outside /vram (such as a stale second plane of a one-plane format)
         if (!stride || base >= vram_base + vram_size || plane_end <= vram_base)
