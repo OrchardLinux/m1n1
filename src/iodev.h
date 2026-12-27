@@ -31,6 +31,8 @@ struct iodev_ops {
     ssize_t (*read)(void *opaque, void *buf, size_t length);
     ssize_t (*write)(void *opaque, const void *buf, size_t length);
     ssize_t (*queue)(void *opaque, const void *buf, size_t length);
+    /* Optional, for console output: takes what fits without waiting, may be nothing. */
+    ssize_t (*write_nowait)(void *opaque, const void *buf, size_t length);
     void (*flush)(void *opaque);
     void (*handle_events)(void *opaque);
 };
