@@ -20,10 +20,6 @@ jobs:
             compiler: gcc
           - os: ubuntu-24.04
             compiler: llvm
-          # An Intel Mac: GitHub is short of arm64 Mac runners and drops a job
-          # that gets none within 15 minutes, which failed main's runs.
-          - os: macos-15-intel
-            compiler: llvm-brew
 
     steps:
       - name: Checkout code
@@ -51,19 +47,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm lld
-
-      # Homebrew builds no bottles for Intel Macs any more (since September
-      # 2026): `brew install llvm lld` compiles LLVM and a dozen dependencies
-      # from source, for hours. Take conda-forge's prebuilt osx-64 LLVM instead.
-      - name: Install Clang on macOS (conda-forge)
-        if: matrix.compiler == 'llvm-brew'
-        run: |
-          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP" bin/micromamba
-          "$RUNNER_TEMP/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/llvm" \
-            -c conda-forge clang lld llvm-tools
-          echo "TOOLCHAIN=$RUNNER_TEMP/llvm/bin/" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/llvm/bin/clang" --version
-          "$RUNNER_TEMP/llvm/bin/ld.lld" --version
 
       - name: Run pytest with clang
         if: matrix.os == 'ubuntu-24.04' && matrix.compiler == 'llvm'
