@@ -44,6 +44,11 @@
 #define PMGR_A5_USB_OTG 0x1084
 #define PMGR_A5_USBREG  0x1098
 
+#define PMGR_A5X_UPERF    0x1080
+#define PMGR_A5X_USB_OTG  0x1088
+#define PMGR_A5X_USBREG0  0x1090
+#define PMGR_A5X_USBREG1  0x109c
+
 #define PMGR_A6_UPERF   0x1084
 #define PMGR_A6_USB_OTG 0x1088
 #define PMGR_A6_USBREG  0x109c
@@ -102,15 +107,21 @@ struct iodev iodev_usb_vuart = {
 USB_IODEV_WRAPPER(pri, CDC_ACM_PIPE_0)
 USB_IODEV_WRAPPER(sec, CDC_ACM_PIPE_1)
 
-static bool get_usb_pmgr_gates(u32 *uperf, u32 *usb_otg, u32 *usbreg)
+static bool get_usb_pmgr_gates(u32 *uperf, u32 *usb_otg, u32 *usbreg, u32 *usbreg2)
 {
+    *usbreg2 = 0;
     switch (chip_id) {
         case 0x8940:
         case 0x8942:
-        case 0x8945:
             *uperf = PMGR_A5_UPERF;
             *usb_otg = PMGR_A5_USB_OTG;
             *usbreg = PMGR_A5_USBREG;
+            return true;
+        case 0x8945:
+            *uperf = PMGR_A5X_UPERF;
+            *usb_otg = PMGR_A5X_USB_OTG;
+            *usbreg = PMGR_A5X_USBREG0;
+            *usbreg2 = PMGR_A5X_USBREG1;
             return true;
         case 0x8950:
             *uperf = PMGR_A6_UPERF;
@@ -137,12 +148,12 @@ static int usb_phy_init(int phy_node, u64 phy, u64 dwc2_regs)
     u32 clksel = 1;
     u32 tune1 = (chip_id == 0x8950) ? OPHYTUNE1_DEVICE_S5L8950X : OPHYTUNE1_DEVICE;
     u32 tune2 = OPHYTUNE2_DEVICE;
-    u32 uperf_off, otg_off, reg_off;
+    u32 uperf_off, otg_off, reg_off, reg2_off;
 
     ADT_GETPROP(adt, phy_node, "uotgtune1-device", &tune1);
     ADT_GETPROP(adt, phy_node, "uotgtune2-device", &tune2);
 
-    if (get_usb_pmgr_gates(&uperf_off, &otg_off, &reg_off)) {
+    if (get_usb_pmgr_gates(&uperf_off, &otg_off, &reg_off, &reg2_off)) {
         int path[8];
         u64 pmgr;
 
@@ -153,7 +164,8 @@ static int usb_phy_init(int phy_node, u64 phy, u64 dwc2_regs)
         }
         /* The chip's own firmware enables these parents in this order */
         if (a32_pmgr_gate_on(pmgr + uperf_off) || a32_pmgr_gate_on(pmgr + otg_off) ||
-            a32_pmgr_gate_on(pmgr + reg_off))
+            a32_pmgr_gate_on(pmgr + reg_off) ||
+            (reg2_off && a32_pmgr_gate_on(pmgr + reg2_off)))
             return -1;
     } else {
         printf("usb: unknown chip 0x%x, keeping the power states the boot stage left\n", chip_id);
@@ -202,13 +214,17 @@ void usb_init(void)
         return;
 
     int phy_node = adt_path_offset_trace(adt, "/arm-io/otgphyctrl", phy_path);
+    if (phy_node < 0)
+        phy_node = adt_path_offset_trace(adt, "/arm-io/otgphyctrl0", phy_path);
     if (phy_node < 0 || adt_get_reg(adt, phy_path, "reg", 0, &phy, NULL)) {
-        printf("usb: no /arm-io/otgphyctrl\n");
+        printf("usb: no /arm-io/otgphyctrl or /arm-io/otgphyctrl0\n");
         return;
     }
-    if (adt_path_offset_trace(adt, "/arm-io/usb-complex/usb-device", dev_path) < 0 ||
-        adt_get_reg(adt, dev_path, "reg", 0, &regs, NULL)) {
-        printf("usb: no /arm-io/usb-complex/usb-device\n");
+    int dev_node = adt_path_offset_trace(adt, "/arm-io/usb-complex/usb-device", dev_path);
+    if (dev_node < 0)
+        dev_node = adt_path_offset_trace(adt, "/arm-io/usb0-complex/usb0-device", dev_path);
+    if (dev_node < 0 || adt_get_reg(adt, dev_path, "reg", 0, &regs, NULL)) {
+        printf("usb: no /arm-io/usb-complex/usb-device or /arm-io/usb0-complex/usb0-device\n");
         return;
     }
 
