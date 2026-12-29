@@ -3,6 +3,7 @@
 #include "tristar.h"
 #include "adt.h"
 #include "i2c.h"
+#include "smc.h"
 #include "types.h"
 #include "utils.h"
 
@@ -19,7 +20,10 @@
 #define TRISTAR_REV               0x0f
 #define TRISTAR_REV_CBTL1610(rev) (((rev) & 0xf0) == 0x80)
 
-#define TRISTAR_BUSES 4
+static const char *const tristar_buses[] = {
+    "/arm-io/i2c0",     "/arm-io/i2c1", "/arm-io/i2c2", "/arm-io/i2c3",
+    "/arm-io/smc-i2c1", // T8015 (CBTL1612, same registers)
+};
 
 static int tristar_reset_switch(i2c_dev_t *i2c)
 {
@@ -46,13 +50,15 @@ static int tristar_reset_switch(i2c_dev_t *i2c)
 
 void tristar_init(void)
 {
-    char bus[] = "/arm-io/i2c0", node[] = "/arm-io/i2c0/tristar";
+    for (size_t i = 0; i < ARRAY_SIZE(tristar_buses); i++) {
+        const char *bus = tristar_buses[i];
+        char node[32];
 
-    for (int i = 0; i < TRISTAR_BUSES; i++) {
-        bus[sizeof(bus) - 2] = node[sizeof(bus) - 2] = '0' + i;
+        snprintf(node, sizeof(node), "%s/tristar", bus);
         if (adt_path_offset(adt, node) < 0)
             continue;
 
+        smc_power_on(); // T8015's bus is behind the SMC's power gates; does nothing on other chips
         i2c_dev_t *i2c = i2c_init(bus);
         if (!i2c)
             return;
