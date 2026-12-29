@@ -217,3 +217,29 @@ int i2c_smbus_read8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val)
         return -1;
     return 0;
 }
+
+int i2c_read_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val)
+{
+    i2c_clear_fifos(dev);
+    i2c_clear_status(dev);
+
+    if (i2c_xfer_write(dev, addr, 1, 0, &reg, 1))
+        return -1;
+
+    i2c_xfer_start_read(dev, addr, 1);
+    if (i2c_xfer_read(dev, val, 1) != 1)
+        return -1;
+
+    return poll32(dev->base + PASEMI_STATUS, PASEMI_STATUS_XFER_ENDED, PASEMI_STATUS_XFER_ENDED,
+                  50000);
+}
+
+int i2c_write_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 val)
+{
+    u8 bfr[2] = {reg, val};
+
+    i2c_clear_fifos(dev);
+    i2c_clear_status(dev);
+
+    return i2c_xfer_write(dev, addr, 1, 1, bfr, sizeof(bfr));
+}

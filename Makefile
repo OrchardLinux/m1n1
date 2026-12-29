@@ -184,6 +184,7 @@ OBJECTS := \
 	string.o \
 	tunables.o tunables_static.o \
 	tps6598x.o \
+	tristar.o \
 	uart.o \
 	uartproxy.o \
 	usb.o usb_dwc3.o usb_dwc2.o \

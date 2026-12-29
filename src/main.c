@@ -25,6 +25,7 @@
 #include "smp.h"
 #include "string.h"
 #include "tps6598x.h"
+#include "tristar.h"
 #include "uart.h"
 #include "uartproxy.h"
 #include "usb.h"
@@ -275,6 +276,8 @@ void m1n1_main(void)
     wdt_disable();
 #ifndef BRINGUP
     pmgr_init();
+    if (!is_mac)
+        tristar_init();
 #ifdef USE_DEBUG_USB
     tps6598x_enable_debugusb();
 #endif
