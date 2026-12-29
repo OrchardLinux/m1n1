@@ -202,6 +202,37 @@ static int dt_set_rng_seed_adt(int node)
     return 0;
 }
 
+/*
+ * A devicetree whose display driver can give the framebuffer back to the system names a disabled
+ * reserved-memory node for it in memory-region. Fill that in: dt_set_memory() then adds it to the
+ * RAM map, where it stays reserved until the driver frees it. For any other kernel the framebuffer
+ * stays outside of RAM, which it could not map otherwise.
+ */
+static int dt_set_fb_region(int fb, u64 base, u64 size)
+{
+    int len;
+    const fdt32_t *phandle = fdt_getprop(dt, fb, "memory-region", &len);
+    if (!phandle || len != sizeof(*phandle))
+        return 0;
+
+    int node = fdt_node_offset_by_phandle(dt, fdt32_ld(phandle));
+    if (node < 0)
+        bail("FDT: framebuffer memory-region not found\n");
+
+    if (base & (get_page_size() - 1)) {
+        printf("FDT: framebuffer is not page-aligned, keeping it out of RAM\n");
+        return 0;
+    }
+
+    fdt64_t reg[2] = {cpu_to_fdt64(base), cpu_to_fdt64(ALIGN_UP(size, get_page_size()))};
+    if (fdt_setprop(dt, node, "reg", reg, sizeof(reg)))
+        bail("FDT: couldn't set framebuffer memory-region\n");
+
+    fdt_delprop(dt, node, "status"); // may fail if it does not exist
+
+    return 0;
+}
+
 static int dt_set_fb(void)
 {
     if (!cur_boot_args.video.base) {
@@ -263,8 +294,10 @@ static int dt_set_fb(void)
 
     printf("FDT: %s base 0x%lx size 0x%lx\n", fbname, fb_base, fb_size);
 
-    // We do not need to reserve the framebuffer, as it will be excluded from the usable RAM
-    // range already.
+    // Without a memory-region we do not need to reserve the framebuffer, as it will be excluded
+    // from the usable RAM range already.
+    if (dt_set_fb_region(fb, fb_base, fb_size))
+        return -1;
 
     // save notch height in the dcp node if present
     if (cur_boot_args.video.height - fb_height) {
