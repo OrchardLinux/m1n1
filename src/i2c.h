@@ -19,4 +19,8 @@ int i2c_smbus_write32(i2c_dev_t *dev, u8 addr, u8 reg, u32 val);
 int i2c_smbus_read16(i2c_dev_t *dev, u8 addr, u8 reg, u16 *val);
 int i2c_smbus_read8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val);
 
+/* Plain one-byte registers, without the SMBus block length */
+int i2c_read_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val);
+int i2c_write_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 val);
+
 #endif
