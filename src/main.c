@@ -307,6 +307,7 @@ void m1n1_main(void)
 
     printf("Preparing to run next stage at %p...\n", next_stage.entry);
 
+    main_storage_shutdown();
     nvme_shutdown();
     exception_shutdown();
 #ifndef BRINGUP
