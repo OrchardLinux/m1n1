@@ -42,6 +42,7 @@
 #include <linux/mtd/apple-ppn.h>
 
 #include "../../adt.h"
+#include "../../wdt.h"
 #include "../a32_pmgr.h"
 #include "apple-sftl.h"
 #include "mtd-apple-h2fmi.h"
@@ -123,6 +124,9 @@ struct h2fmi_bus {
 struct h2fmi {
 	struct device *dev;
 	struct h2fmi_bus bus[H2FMI_BUSES];
+	u32 ce_bitmap;		/* populated CEs: low byte bus 0, high byte bus 1 */
+	u8 ce[H2FMI_BUSES][8];	/* populated CE indices per bus */
+	unsigned int nr_ces;	/* populated CEs per bus */
 	bool inherited_ddr_only;	/* S5L8950X inherits both packages in DDR mode */
 	bool reset_needed;	/* a transaction failed; reset before the next */
 	unsigned int resets;
@@ -389,12 +393,12 @@ static void h2fmi_sdr_unit_start(struct h2fmi_bus *b, bool transmit)
 }
 
 /* The units arrive in the stream order of the raw page. */
-static int h2fmi_sdr_receive(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *raw)
+static int h2fmi_sdr_receive(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *raw, u32 len)
 {
 	unsigned int sector, word;
 	int ret;
 
-	for (sector = 0; sector < H2FMI_PAGE_RAW / H2FMI_SDR_SECTOR; sector++) {
+	for (sector = 0; sector < len / H2FMI_SDR_SECTOR; sector++) {
 		u8 *p = raw + sector * H2FMI_SDR_SECTOR;
 
 		if (!(sector % 4))
@@ -470,14 +474,14 @@ static int h2fmi_cmd_addr(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 add
 /* Parameters (92 97) or a feature (EE E7): status, 7A, data, 77. A tail
  * shorter than a word moves as one more 4-byte transfer.
  */
-static int h2fmi_sdr_get(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u8 op2, u32 address,
-			 int naddr, u8 *buf, u32 length)
+static int h2fmi_sdr_get(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int ce,
+			 u8 op, u8 op2, u32 address, int naddr, u8 *buf, u32 length)
 {
 	u32 done = 0;
 	u8 status = 0;
 	int ret;
 
-	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
+	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	h2fmi_sdr_clear(b);
 	ret = h2fmi_cmd_addr_cmd(fmi, b, op, op2, address, naddr);
 	if (!ret)
@@ -507,13 +511,14 @@ static int h2fmi_sdr_get(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u8 op2, 
 }
 
 /* Set feature: EF and two address bytes, one word out, E7, status, 77. */
-static int h2fmi_sdr_set(struct h2fmi *fmi, struct h2fmi_bus *b, u16 feature, u32 value)
+static int h2fmi_sdr_set(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int ce,
+			 u16 feature, u32 value)
 {
 	u8 word[4], status = 0;
 	int ret;
 
 	put_unaligned_le32(value, word);
-	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
+	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	writel(6, b->fmi + FMI_CONTROL);
 	ret = h2fmi_cmd_addr(fmi, b, 0xef, feature, 2);
 	if (!ret) {
@@ -534,12 +539,12 @@ static int h2fmi_sdr_set(struct h2fmi *fmi, struct h2fmi_bus *b, u16 feature, u3
 	return ret;
 }
 
-static int h2fmi_sdr_id(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *id)
+static int h2fmi_sdr_id(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int ce, u8 *id)
 {
 	u32 v;
 	int ret;
 
-	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
+	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	h2fmi_sdr_clear(b);
 	ret = h2fmi_cmd_addr(fmi, b, 0x90, 0, 1);
 	if (!ret) {
@@ -557,20 +562,11 @@ static int h2fmi_sdr_id(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *id)
 	return ret;
 }
 
-/*
- * Bring both packages up in SDR in the order Cascadia's driver read the
- * whole 16 GB device with: software resets, the ECC window's init register,
- * a NAND reset of the populated CE at the low-power timing, read ID, the
- * parameters, the asynchronous power state on each CE once both are reset
- * (without it every array read fails), the working timing, the firmware
- * version and every CAU's bad-block table. Caller holds both bus locks.
- * After a failure, expect is the geometry already in use.
- */
 static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *expect)
 {
 	struct h2fmi_geometry g;
 	u8 id[H2FMI_ID_SIZE], firmware[H2FMI_FIRMWARE_SIZE];
-	unsigned int i, cau;
+	unsigned int i, c, cau;
 	int ret;
 
 	for (i = 0; i < H2FMI_BUSES; i++) {
@@ -584,25 +580,31 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 	for (i = 0; i < H2FMI_BUSES; i++) {
 		struct h2fmi_bus *b = &fmi->bus[i];
 
-		writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
-		udelay(10);
-		ret = h2fmi_cmd1(fmi, b, 0xff);
-		writel(0, b->fmc + FMC_CE_CTRL);
-		if (ret)
-			return ret;
-		msleep(50);
-		b->if_ctrl = H2FMI_IF_CTRL_LOW_POWER;
-		writel(b->if_ctrl, b->fmc + FMC_IF_CTRL);
-		ret = h2fmi_sdr_id(fmi, b, id);
-		if (ret)
-			return ret;
-		if (!h2fmi_ppn_id(id)) {
-			dev_err(fmi->dev, "bus %u: ID %*ph is not PPN 1.5\n", i, H2FMI_ID_SIZE, id);
-			return -ENODEV;
+		for (c = 0; c < fmi->nr_ces; c++) {
+			unsigned int ce = fmi->ce[i][c];
+
+			b->if_ctrl = 0;
+			h2fmi_sdr_reset(b);
+			writel(1u << ce, b->fmc + FMC_CE_CTRL);
+			udelay(10);
+			ret = h2fmi_cmd1(fmi, b, 0xff);
+			writel(0, b->fmc + FMC_CE_CTRL);
+			if (ret)
+				return ret;
+			msleep(50);
+			b->if_ctrl = H2FMI_IF_CTRL_LOW_POWER;
+			writel(b->if_ctrl, b->fmc + FMC_IF_CTRL);
+			ret = h2fmi_sdr_id(fmi, b, ce, id);
+			if (ret)
+				return ret;
+			if (!h2fmi_ppn_id(id)) {
+				dev_err(fmi->dev, "bus %u ce %u: unsupported PPN ID\n", i, ce);
+				return -ENODEV;
+			}
 		}
 	}
-	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], 0x92, 0x97, 0, 1, fmi->bus[0].page,
-			    H2FMI_PARAMS_SIZE);
+	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], fmi->ce[0][0], 0x92, 0x97, 0, 1,
+			    fmi->bus[0].page, H2FMI_PARAMS_SIZE);
 	if (!ret)
 		ret = h2fmi_parse_geometry(fmi->bus[0].page, H2FMI_PARAMS_SIZE, &g);
 	if (ret)
@@ -610,24 +612,32 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 	/* After a failure, the parameters must describe the package in use. */
 	if (expect && memcmp(expect, &g, sizeof(g)))
 		return -ENODEV;
-	for (i = 0; i < H2FMI_BUSES; i++) {
-		ret = h2fmi_sdr_set(fmi, &fmi->bus[i], H2FMI_FEATURE_POWER, H2FMI_POWER_ASYNC);
-		if (ret) {
-			dev_err(fmi->dev, "bus %u: power state: %d\n", i, ret);
-			return ret;
+	for (i = 0; i < H2FMI_BUSES; i++)
+		for (c = 0; c < fmi->nr_ces; c++) {
+			unsigned int ce = fmi->ce[i][c];
+
+			ret = h2fmi_sdr_set(fmi, &fmi->bus[i], ce,
+					    H2FMI_FEATURE_POWER, H2FMI_POWER_ASYNC);
+			if (ret) {
+				dev_err(fmi->dev, "bus %u ce %u: power state: %d\n", i, ce, ret);
+				return ret;
+			}
 		}
-	}
 	for (i = 0; i < H2FMI_BUSES; i++) {
 		fmi->bus[i].if_ctrl = H2FMI_IF_CTRL_SDR;
 		writel(H2FMI_IF_CTRL_SDR, fmi->bus[i].fmc + FMC_IF_CTRL);
 	}
-	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], 0xee, 0xe7, H2FMI_FEATURE_FIRMWARE, 2,
-			    firmware, sizeof(firmware));
+	if (g.page_raw != H2FMI_PAGE_RAW) {
+		dev_info(fmi->dev, "PPN %u-byte page, %u CE/bus, SDR\n", g.page_data, fmi->nr_ces);
+		return 0;
+	}
+	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], fmi->ce[0][0], 0xee, 0xe7,
+			    H2FMI_FEATURE_FIRMWARE, 2, firmware, sizeof(firmware));
 	if (ret)
 		return ret;
 	for (i = 0; i < H2FMI_BUSES; i++)
 		for (cau = 0; cau < g.caus; cau++) {
-			ret = h2fmi_sdr_get(fmi, &fmi->bus[i], 0xee, 0xe7,
+			ret = h2fmi_sdr_get(fmi, &fmi->bus[i], fmi->ce[i][0], 0xee, 0xe7,
 					    h2fmi_bad_block_feature(cau), 2, fmi->bus[i].page,
 					    h2fmi_bad_block_bytes(&g));
 			if (ret) {
@@ -691,30 +701,30 @@ static int h2fmi_lock(struct h2fmi *fmi, struct h2fmi_bus *b)
 }
 
 /* Caller holds b->lock. A page read in SDR, or the parameters. */
-static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row,
-			  u8 *buffer, u32 length, u8 *status)
+static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int ce,
+			  u8 op, u32 row, u8 *buffer, u32 length, u8 *status)
 {
 	u32 addr0, addr1;
 	int ret, end_ret = 0;
 
 	if (op == 0x92) {
 		h2fmi_sdr_reset(b);
-		ret = h2fmi_sdr_get(fmi, b, 0x92, 0x97, 0, 1, buffer, length);
+		ret = h2fmi_sdr_get(fmi, b, ce, 0x92, 0x97, 0, 1, buffer, length);
 		*status = ret ? 0 : PPN_ST_GOOD;
 		h2fmi_sdr_reset(b);
 		return ret;
 	}
-	if (length != H2FMI_PAGE_RAW)
+	if (length != b->geometry.page_raw)
 		return -EINVAL;
-	h2fmi_full_address(row, &addr0, &addr1);
+	h2fmi_full_address(length, row, &addr0, &addr1);
 	h2fmi_sdr_reset(b);
-	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
+	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	h2fmi_sdr_clear(b);
 	ret = h2fmi_cmd_write(fmi, b, 0x0a, 0x37);
 	if (!ret) {
 		writel(addr0, b->fmc + FMC_ADDR0);
 		writel(addr1, b->fmc + FMC_ADDR1);
-		writel((8 + 7) & 7, b->fmc + FMC_ADDRNUM);
+		writel((b->geometry.full_bytes + 7) & 7, b->fmc + FMC_ADDRNUM);
 		writel(0xb, b->fmc + FMC_RW_CTRL);
 		ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 0xb, 0xb);
 	}
@@ -724,7 +734,7 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	if (!ret && !(*status & BIT(4))) {
 		ret = h2fmi_cmd1(fmi, b, 0x7a);
 		if (!ret)
-			ret = h2fmi_sdr_receive(fmi, b, buffer);
+			ret = h2fmi_sdr_receive(fmi, b, buffer, length);
 		end_ret = h2fmi_cmd1(fmi, b, 0x77);
 	}
 	writel(0, b->fmc + FMC_CE_CTRL);
@@ -734,7 +744,7 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 
 /* Caller holds b->lock. All exits release CE and restore inherited state. */
 static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
-				  u8 op, u8 op2, u32 address, int naddr,
+				  unsigned int ce, u8 op, u8 op2, u32 address, int naddr,
 				  u8 *buffer, u32 length, u8 *status)
 {
 	u32 on, if_ctrl;
@@ -744,7 +754,7 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (b->failed)
 		return -EIO;
 	if (b->sdr) {
-		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status);
+		ret = h2fmi_sdr_read(fmi, b, ce, op, address, buffer, length, status);
 		if (ret)
 			h2fmi_fail(fmi);
 		return ret;
@@ -754,7 +764,7 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (on != 5)
 		return -EIO;
 
-	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
+	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	h2fmi_clear_irqs(b);
 	ret = h2fmi_cmd_addr_cmd(fmi, b, op, op2, address, naddr);
 	if (!ret)
@@ -779,30 +789,30 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	return 0;
 }
 
-static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
+static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b,
+			       unsigned int ce, struct h2fmi_geometry *out)
 {
 	u8 status = 0;
 	int ret;
 
 	mutex_lock(&b->lock);
-	ret = h2fmi_read_transaction(fmi, b, 0x92, 0x97, 0, 1,
+	ret = h2fmi_read_transaction(fmi, b, ce, 0x92, 0x97, 0, 1,
 				     b->page, H2FMI_PARAMS_SIZE, &status);
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
 	if (!ret)
-		ret = h2fmi_parse_geometry(b->page, H2FMI_PARAMS_SIZE,
-					   &b->geometry);
+		ret = h2fmi_parse_geometry(b->page, H2FMI_PARAMS_SIZE, out);
 	mutex_unlock(&b->lock);
 	return ret;
 }
 
-/* Strip the FTL's metadata out of a raw page: 4 x (1024 data, 16 meta, 3072
- * data) becomes 16384 of data and, if asked, 64 of OOB. */
-static void h2fmi_split_page(const u8 *raw, u8 *data, u8 *oob)
+/* Strip the FTL's metadata out of a raw page: N x (1024 data, 16 meta, 3072
+ * data) becomes N*4096 of data and, if asked, N*16 of OOB. */
+static void h2fmi_split_page(const u8 *raw, u8 *data, u8 *oob, unsigned int chunks)
 {
-	int c;
+	unsigned int c;
 
-	for (c = 0; c < H2FMI_CHUNKS; c++) {
+	for (c = 0; c < chunks; c++) {
 		const u8 *src = raw + c * H2FMI_CHUNK_RAW;
 
 		if (data) {
@@ -825,39 +835,47 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 {
 	struct h2fmi *fmi = priv;
 	struct h2fmi_bus *b;
+	const struct h2fmi_geometry *g;
+	unsigned int ce_idx, local_cau, ce;
 	u32 row;
 	int ret;
 
 	if (bus >= H2FMI_BUSES || !data || !oob || !status)
 		return -EINVAL;
 	b = &fmi->bus[bus];
+	g = &b->geometry;
+	ce_idx = cau / g->caus;
+	local_cau = cau % g->caus;
+	if (ce_idx >= fmi->nr_ces)
+		return -EINVAL;
+	ce = fmi->ce[bus][ce_idx];
 	if (context)
-		ret = h2fmi_slc_row(&b->geometry, cau, block, page, &row);
+		ret = h2fmi_slc_row(g, local_cau, block, page, &row);
 	else
-		ret = h2fmi_page_row(&b->geometry, cau, block, page, &row);
+		ret = h2fmi_page_row(g, local_cau, block, page, &row);
 	if (ret)
 		return ret;
 
 	/* Retired pages have no data phase. Never return a stale page buffer. */
-	memset(data, 0, H2FMI_PAGE_DATA);
-	memset(oob, 0, H2FMI_PAGE_OOB);
+	memset(data, 0, g->page_data);
+	memset(oob, 0, g->page_oob);
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, status);
+	ret = h2fmi_read_transaction(fmi, b, ce, 0x0a, 0x37, row, g->row_bytes,
+				     b->page, g->page_raw, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
 		if (*status == PPN_ST_ERASED &&
-		    (h2fmi_clean_by_status_package(&b->geometry) ||
+		    (h2fmi_clean_by_status_package(g) ||
 		     (fmi->inherited_ddr_only &&
 		      h2fmi_raw_page_erased_bounded(*status, b->page,
 						    H2FMI_CLEAN_MAX_NON_FF_BYTES,
 						    H2FMI_CLEAN_MAX_ZERO_BITS))))
-			memset(b->page, 0xff, H2FMI_PAGE_RAW);
-		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW))
+			memset(b->page, 0xff, g->page_raw);
+		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, g->page_raw))
 			ret = -EIO;
 		else
-			h2fmi_split_page(b->page, data, oob);
+			h2fmi_split_page(b->page, data, oob, g->chunks);
 	} else if (!ret && *status != PPN_ST_RETIRED) {
 		/* Distinguish an uncorrectable row from a broken transaction. */
 		ret = fmi->inherited_ddr_only && (*status == 0x43 || *status == 0xc1) ?
@@ -901,23 +919,27 @@ static int flash_read_page(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block, unsigned int page, bool context,
 			   u8 *data, u8 *oob, u8 *status)
 {
+	struct h2fmi *fmi = priv;
+	u32 pdata = fmi->bus[0].geometry.page_data;
+	u32 poob = fmi->bus[0].geometry.page_oob;
 	int ret;
 
 	if (flash_last.valid && flash_last.bus == bus && flash_last.cau == cau &&
 	    flash_last.block == block && flash_last.page == page &&
 	    flash_last.context == context) {
-		memcpy(data, flash_last.data, H2FMI_PAGE_DATA);
-		memcpy(oob, flash_last.oob, H2FMI_PAGE_OOB);
+		memcpy(data, flash_last.data, pdata);
+		memcpy(oob, flash_last.oob, poob);
 		*status = PPN_ST_GOOD;
 		return 0;
 	}
 
+	wdt_extend();
 	flash_last.valid = false;
 	ret = h2fmi_ppn_read(priv, bus, cau, block, page, context, data, oob, status);
 	if (ret || *status != PPN_ST_GOOD)
 		return ret;
-	memcpy(flash_last.data, data, H2FMI_PAGE_DATA);
-	memcpy(flash_last.oob, oob, H2FMI_PAGE_OOB);
+	memcpy(flash_last.data, data, pdata);
+	memcpy(flash_last.oob, oob, poob);
 	flash_last.bus = bus;
 	flash_last.cau = cau;
 	flash_last.block = block;
@@ -935,6 +957,7 @@ static int flash_controller_init(void)
 {
 	int path[8];
 	int i, ret;
+	unsigned int c;
 	int node = adt_path_offset_trace(adt, "/arm-io/flash-controller0", path);
 
 	if (node < 0) {
@@ -954,6 +977,39 @@ static int flash_controller_init(void)
 		for (size_t gate = 0; gate < ARRAY_SIZE(fmi_gates); gate++)
 			if (a32_pmgr_gate_on(pmgr + fmi_gates[gate]))
 				return -ETIMEDOUT;
+	} else if (adt_is_compatible(adt, node, "fmi,s5l8945x")) {
+		/* S5L8945X (A5X): FMI0, FMI0 BCH, FMI1, FMI1 BCH. */
+		static const u16 fmi_gates[] = {0x10e0, 0x10e4, 0x10e8, 0x10ec};
+		int pmgr_path[8];
+		u64 pmgr;
+		if (adt_path_offset_trace(adt, "/arm-io/pmgr", pmgr_path) < 0 ||
+		    adt_get_reg(adt, pmgr_path, "reg", 0, &pmgr, NULL))
+			return -ENODATA;
+		for (size_t gate = 0; gate < ARRAY_SIZE(fmi_gates); gate++)
+			if (a32_pmgr_gate_on(pmgr + fmi_gates[gate]))
+				return -ETIMEDOUT;
+	}
+
+	flash.ce_bitmap = 0x101;
+	{
+		int disk = adt_path_offset(adt, "/arm-io/flash-controller0/disk");
+		u32 bm;
+
+		if (disk >= 0 && ADT_GETPROP(adt, disk, "ce-bitmap", &bm) >= 0 && bm)
+			flash.ce_bitmap = bm;
+	}
+	flash.nr_ces = 0;
+	for (i = 0; i < H2FMI_BUSES; i++) {
+		unsigned int n = 0;
+
+		for (c = 0; c < 8; c++)
+			if ((flash.ce_bitmap >> (i * 8 + c)) & 1)
+				flash.ce[i][n++] = c;
+		if (!n || (i && n != flash.nr_ces)) {
+			printf("Storage: unsupported ce-bitmap 0x%x\n", flash.ce_bitmap);
+			return -EINVAL;
+		}
+		flash.nr_ces = n;
 	}
 
 	/* Six regions, in the ADT's order: FMI, FMC, ECC for bus 0, then bus 1. */
@@ -998,16 +1054,23 @@ static int flash_controller_init(void)
 	}
 
 	for (i = 0; i < H2FMI_BUSES; i++) {
-		ret = h2fmi_read_geometry(&flash, &flash.bus[i]);
-		if (ret) {
-			printf("Storage: bus %d: PPN discovery failed (%d)\n", i, ret);
-			return ret;
+		for (c = 0; c < flash.nr_ces; c++) {
+			struct h2fmi_geometry g;
+
+			ret = h2fmi_read_geometry(&flash, &flash.bus[i], flash.ce[i][c], &g);
+			if (ret) {
+				printf("Storage: bus %d ce %u: PPN discovery failed (%d)\n",
+				       i, flash.ce[i][c], ret);
+				return ret;
+			}
+			if (i == 0 && c == 0) {
+				flash.bus[0].geometry = g;
+			} else if (memcmp(&flash.bus[0].geometry, &g, sizeof(g))) {
+				printf("Storage: PPN package geometries disagree\n");
+				return -EINVAL;
+			}
 		}
-		if (i && memcmp(&flash.bus[0].geometry, &flash.bus[i].geometry,
-				sizeof(flash.bus[0].geometry))) {
-			printf("Storage: PPN package geometries disagree\n");
-			return -EINVAL;
-		}
+		flash.bus[i].geometry = flash.bus[0].geometry;
 	}
 	return 0;
 }
@@ -1026,15 +1089,18 @@ bool main_storage_init(void)
 	if (ret)
 		return false;
 
+	memset(&flash_ppn, 0, sizeof(flash_ppn));
 	flash_ppn.ops = &flash_ops;
 	flash_ppn.priv = &flash;
 	flash_ppn.buses = H2FMI_BUSES;
-	flash_ppn.caus = flash.bus[0].geometry.caus;
+	flash_ppn.caus = flash.nr_ces * flash.bus[0].geometry.caus;
 	flash_ppn.blocks = flash.bus[0].geometry.blocks;
 	flash_ppn.pages = flash.bus[0].geometry.pages;
+	flash_ppn.page_size = flash.bus[0].geometry.page_data;
+	flash_ppn.oob_size = flash.bus[0].geometry.page_oob;
 
-	printf("Storage: %u CAUs per bus, %u blocks of %u pages; reading the flash maps...\n",
-	       flash_ppn.caus, flash_ppn.blocks, flash_ppn.pages);
+	printf("Storage: %u CAUs per bus, %u blocks of %u pages (%u B); reading the flash maps...\n",
+	       flash_ppn.caus, flash_ppn.blocks, flash_ppn.pages, flash_ppn.page_size);
 
 	ret = apple_sftl_load(&flash_ppn, &flash_sftl);
 	if (ret) {
