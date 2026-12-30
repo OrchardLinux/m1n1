@@ -17,6 +17,7 @@
 typedef u16 __le16;
 typedef u32 __le32;
 typedef u64 __le64;
+typedef unsigned long ulong;
 
 #define U8_MAX  ((u8)~0U)
 #define U16_MAX ((u16)~0U)
@@ -25,6 +26,7 @@ typedef u64 __le64;
 
 #define EPERM      1
 #define EIO        5
+#define ENXIO      6
 #define E2BIG      7
 #define EBUSY      16
 #define ENODEV     19
@@ -36,6 +38,7 @@ typedef u64 __le64;
 #define EOVERFLOW  75
 #define EOPNOTSUPP 95
 #define ETIMEDOUT  110
+#define ESTALE     116
 #include <errno.h>
 
 #define BIT_ULL(x)         (1ULL << (x))
@@ -74,6 +77,10 @@ typedef u64 __le64;
 #define MODULE_LICENSE(x)
 #define MODULE_DESCRIPTION(x)
 #define MODULE_AUTHOR(x)
+#define module_param(name, type, perm)
+
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_sub_overflow(a, b, d) __builtin_sub_overflow(a, b, d)
 
 #define rcu_assign_pointer(p, v) ((p) = (v))
 #define rcu_dereference_raw(p)   (p)
@@ -106,6 +113,48 @@ static inline void __clear_bit(unsigned int nr, unsigned long *map)
 }
 #define set_bit   __set_bit
 #define clear_bit __clear_bit
+
+static inline bool test_and_set_bit(unsigned int nr, unsigned long *map)
+{
+    bool old = test_bit(nr, map);
+    __set_bit(nr, map);
+    return old;
+}
+
+static inline unsigned int bitmap_weight(const unsigned long *map, unsigned int bits)
+{
+    unsigned int i, count = 0;
+    for (i = 0; i < bits / BITS_PER_LONG; i++)
+        count += hweight32((u32)map[i]);
+    if (bits % BITS_PER_LONG)
+        count += hweight32((u32)(map[i] & ((1UL << (bits % BITS_PER_LONG)) - 1)));
+    return count;
+}
+
+static inline void bitmap_copy(unsigned long *dst, const unsigned long *src, unsigned int bits)
+{
+    memcpy(dst, src, BITS_TO_LONGS(bits) * sizeof(unsigned long));
+}
+
+static inline void bitmap_zero(unsigned long *dst, unsigned int bits)
+{
+    memset(dst, 0, BITS_TO_LONGS(bits) * sizeof(unsigned long));
+}
+
+static inline unsigned int find_next_bit(const unsigned long *map, unsigned int size,
+                                         unsigned int offset)
+{
+    while (offset < size) {
+        if (test_bit(offset, map))
+            return offset;
+        offset++;
+    }
+    return size;
+}
+
+#define for_each_set_bit(bit, addr, size)                                                          \
+    for ((bit) = find_next_bit((addr), (size), 0); (bit) < (size);                                 \
+         (bit) = find_next_bit((addr), (size), (bit) + 1))
 
 static inline u16 get_unaligned_le16(const void *p)
 {
@@ -248,6 +297,10 @@ struct device;
 #define dev_err(dev, ...)  printf("sftl: " __VA_ARGS__)
 #define dev_warn(dev, ...) printf("sftl: " __VA_ARGS__)
 #define dev_info(dev, ...) printf("sftl: " __VA_ARGS__)
+#define dev_info_ratelimited(dev, ...) printf("sftl: " __VA_ARGS__)
+#define dev_warn_ratelimited(dev, ...) printf("sftl: " __VA_ARGS__)
+#define dev_info_once(dev, ...) printf("sftl: " __VA_ARGS__)
+#define dev_warn_once(dev, ...) printf("sftl: " __VA_ARGS__)
 #define pr_err(...)        printf("sftl: " __VA_ARGS__)
 #define pr_warn(...)       printf("sftl: " __VA_ARGS__)
 #define pr_info(...)       printf("sftl: " __VA_ARGS__)

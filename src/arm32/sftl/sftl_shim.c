@@ -5,7 +5,11 @@
 #include <linux/kernel.h>
 #include <linux/mtd/apple-ppn.h>
 
+#include "apple-sftl.h"
 #include "apple-sftl-vfl.h"
+
+/* m1n1 is read-only and never invokes checkpoint writers. */
+const struct apple_sftl_checkpoint_ops apple_sftl_12h321_checkpoint_ops;
 
 void *memchr_inv(const void *start, int c, size_t bytes)
 {
