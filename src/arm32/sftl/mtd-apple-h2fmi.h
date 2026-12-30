@@ -25,6 +25,11 @@
 #define PPN_ST_RETIRED		0x45
 #define PPN_ST_ERASED		0x49
 
+#define H2FMI_PAGE_RAW_8K	8224
+#define H2FMI_PAGE_DATA_8K	8192
+#define H2FMI_PAGE_OOB_8K	32
+#define H2FMI_CHUNKS_8K		2
+
 struct h2fmi_geometry {
 	u32 caus;
 	u32 blocks;
@@ -33,16 +38,22 @@ struct h2fmi_geometry {
 	u32 block_bits;
 	u32 cau_bits;
 	u32 slc_pages;
+	u32 chunks;
+	u32 page_data;
+	u32 page_oob;
+	u32 page_raw;
+	u8 row_bytes;
+	u8 full_bytes;
 };
 
-/* Restrict discovery to the two measured PPN 1.5 package profiles. The
- * parameter response does not identify a PPN protocol revision. The existing
- * platform compatible continues to select that protocol explicitly.
+/* Restrict discovery to measured PPN package profiles (16 KiB PPN 1.5 and
+ * 8 KiB PPN 1.3 / 1.6 on S5L8945X). The parameter response does not identify
+ * a PPN protocol revision.
  */
 static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 				       struct h2fmi_geometry *geometry)
 {
-	struct h2fmi_geometry g;
+	struct h2fmi_geometry g = {};
 	u32 cell_bits, cells, raw_bytes;
 
 	if (len != H2FMI_PARAMS_SIZE ||
@@ -59,44 +70,86 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 	cell_bits = get_unaligned_le32(params + 0x2c);
 	cells = get_unaligned_le32(params + 0x30);
 	raw_bytes = get_unaligned_le32(params + 0x34);
-	if (raw_bytes != H2FMI_PAGE_RAW || cell_bits != 1 || cells != 2)
+	if (cell_bits != 1 || cells != 2)
 		return -EOPNOTSUPP;
-	if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1064 &&
-	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
-	    g.page_bits == 8) {
-		*geometry = g;
-		return 0;
+	if (raw_bytes == H2FMI_PAGE_RAW) {
+		g.chunks = H2FMI_CHUNKS;
+		g.page_data = H2FMI_PAGE_DATA;
+		g.page_oob = H2FMI_PAGE_OOB;
+		g.page_raw = H2FMI_PAGE_RAW;
+		g.row_bytes = 4;
+		g.full_bytes = 8;
+		if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1064 &&
+		    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			*geometry = g;
+			return 0;
+		}
+		if (g.caus == 8 && g.cau_bits == 3 && g.blocks == 2088 &&
+		    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
+		    g.page_bits == 7) {
+			*geometry = g;
+			return 0;
+		}
+		/*
+		 * iPhone 5 (N41) 16 GB, 12H321: the 64 GB P105 die (2088 blocks of
+		 * 128 MLC / 64 SLC pages, 12 block and 7 page bits) with two CAUs a
+		 * bus instead of eight (cau-bits 1), as the package reported them on
+		 * a live N41AP (2026-12-20).
+		 */
+		if (g.caus == 2 && g.cau_bits == 1 && g.blocks == 2088 &&
+		    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
+		    g.page_bits == 7) {
+			*geometry = g;
+			return 0;
+		}
+		/*
+		 * iPhone 5 (N42) SanDisk 1Xnm64GeX2, PPN 1.5.5: the P105 16 GB
+		 * address layout with 1056 instead of 1064 blocks per CAU (live
+		 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
+		 * blocks-per-cau 1056, block-bits 11, page-address-bits 8, 256 MLC
+		 * and 128 SLC pages, page-size 16448).
+		 */
+		if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1056 &&
+		    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			*geometry = g;
+			return 0;
+		}
+		return -EOPNOTSUPP;
 	}
-	if (g.caus == 8 && g.cau_bits == 3 && g.blocks == 2088 &&
-	    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
-	    g.page_bits == 7) {
-		*geometry = g;
-		return 0;
-	}
-	/*
-	 * iPhone 5 (N41) 16 GB, 12H321: the 64 GB P105 die (2088 blocks of
-	 * 128 MLC / 64 SLC pages, 12 block and 7 page bits) with two CAUs a
-	 * bus instead of eight (cau-bits 1), as the package reported them on
-	 * a live N41AP (2026-12-20).
-	 */
-	if (g.caus == 2 && g.cau_bits == 1 && g.blocks == 2088 &&
-	    g.block_bits == 12 && g.pages == 128 && g.slc_pages == 64 &&
-	    g.page_bits == 7) {
-		*geometry = g;
-		return 0;
-	}
-	/*
-	 * iPhone 5 (N42) SanDisk 1Xnm64GeX2, PPN 1.5.5: the P105 16 GB
-	 * address layout with 1056 instead of 1064 blocks per CAU (live
-	 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
-	 * blocks-per-cau 1056, block-bits 11, page-address-bits 8, 256 MLC
-	 * and 128 SLC pages, page-size 16448).
-	 */
-	if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1056 &&
-	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
-	    g.page_bits == 8) {
-		*geometry = g;
-		return 0;
+	if (raw_bytes == H2FMI_PAGE_RAW_8K) {
+		g.chunks = H2FMI_CHUNKS_8K;
+		g.page_data = H2FMI_PAGE_DATA_8K;
+		g.page_oob = H2FMI_PAGE_OOB_8K;
+		g.page_raw = H2FMI_PAGE_RAW_8K;
+		/* iPad 3 (J1/J2/J2a) 16 GB PPN 1.3: 2 CAUs/CE, 2064 blocks, 3-byte rows. */
+		if (g.caus == 2 && g.cau_bits == 1 && g.blocks == 2064 &&
+		    g.block_bits == 12 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			g.row_bytes = 3;
+			g.full_bytes = 7;
+			*geometry = g;
+			return 0;
+		}
+		/* iPad 3 (J1/J2/J2a) 64 GB PPN 1.3: 4 CAUs/CE, 2064 blocks, 3-byte rows. */
+		if (g.caus == 4 && g.cau_bits == 2 && g.blocks == 2064 &&
+		    g.block_bits == 12 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			g.row_bytes = 3;
+			g.full_bytes = 7;
+			*geometry = g;
+			return 0;
+		}
+		/* iPad 3 (J1/J2/J2a) 32 GB PPN 1.6: 2 CAUs/CE, 2048 blocks, 4-byte rows. */
+		if (g.caus == 2 && g.cau_bits == 3 && g.blocks == 2048 &&
+		    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			g.row_bytes = 4;
+			g.full_bytes = 8;
+			*geometry = g;
+			return 0;
+		}
 	}
 	return -EOPNOTSUPP;
 }
@@ -236,10 +289,11 @@ static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
 #define H2FMI_ID_SIZE		8
 #define H2FMI_SDR_SECTOR	1028	/* a page unit moves as four sectors */
 
-/* Read ID answers "PPN" and the protocol version; both packages are PPN 1.5. */
+/* Read ID answers "PPN" and the protocol version (PPN 1.3, 1.5 or 1.6). */
 static inline bool h2fmi_ppn_id(const u8 *id)
 {
-	return !memcmp(id, "PPN", 3) && id[3] == 1 && id[4] == 5;
+	return !memcmp(id, "PPN", 3) && id[3] == 1 &&
+	       (id[4] == 5 || id[4] == 6 || (id[4] == 0 && (id[5] == 3 || id[5] == 6)));
 }
 
 /* Feature 0x84 | cau << 8 returns one bit per block of that CAU. */
@@ -254,9 +308,9 @@ static inline u16 h2fmi_bad_block_feature(unsigned int cau)
 }
 
 /* An SDR page read sends the full address: u16 byte count, u16 column, row. */
-static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
+static inline void h2fmi_full_address(u32 raw_bytes, u32 row, u32 *addr0, u32 *addr1)
 {
-	*addr0 = H2FMI_PAGE_RAW;
+	*addr0 = raw_bytes & 0xffff;
 	*addr1 = row;
 }
 
