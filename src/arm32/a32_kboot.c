@@ -248,6 +248,24 @@ static int dt_set_serial_number(void)
     return 0;
 }
 
+static int dt_set_nand_ce_bitmap(void)
+{
+    int node = fdt_node_offset_by_compatible(dt, -1, "apple,s5l8945x-fmi");
+    if (node < 0)
+        return 0;
+
+    int anode = adt_path_offset(adt, "/arm-io/flash-controller0/disk");
+    u32 ce_bitmap = 0;
+    if (anode < 0 || ADT_GETPROP(adt, anode, "ce-bitmap", &ce_bitmap) < 0 || !ce_bitmap)
+        return 0;
+
+    if (fdt_setprop_u32(dt, node, "apple,ce-bitmap", ce_bitmap) < 0)
+        bail("FDT: failed to set apple,ce-bitmap\n");
+    printf("FDT: NAND ce-bitmap = 0x%x\n", ce_bitmap);
+
+    return 0;
+}
+
 static int dt_set_charger_calibration(void)
 {
     int node = fdt_node_offset_by_compatible(dt, -1, "apple,pmu-d1972-charger");
@@ -465,6 +483,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_serial_number())
         return -1;
     if (dt_set_charger_calibration())
+        return -1;
+    if (dt_set_nand_ce_bitmap())
         return -1;
     if (dt_set_mac_addresses())
         return -1;
