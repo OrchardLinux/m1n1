@@ -297,9 +297,16 @@ static const struct sftl_geometry sftl_16gb_8k = {
 	.disk_pages = 3906250, .lpages = 3906266,
 	.summary_sequences = true, .degrade_remnants = true,
 	.hidden_tail_type2 = true, .lpp = 2,
+	.footer_chunks = 8,
+	.cut_summaries = true,
 	.reused_names = true, .moved_epochs = true,
 	.older_epoch_subtype1 = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
 	.blank_vfl_bank = true,
+	.torn_context_loses = true,
+	.retire_tokens = true,
 };
 
 /*
