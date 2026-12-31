@@ -1095,6 +1095,52 @@ static int dt_set_als(void)
 }
 
 /*
+ * Touch ID sensor calibration (FSCl). iBoot resolves the ADT's "syscfg/FSCl"
+ * and "syscfg/NvMR" references into the unit's signed blob and its modulation
+ * ratio. They sit in the sensor's node below its SPI bus (spi3/mesa on the
+ * iPhone SE). Boards whose DT names no mesa0 are left alone.
+ */
+static int dt_set_mesa(void)
+{
+    const char *path = fdt_get_alias(dt, "mesa0");
+    if (path == NULL)
+        return 0;
+
+    int node = fdt_path_offset(dt, path);
+    if (node < 0)
+        bail("FDT: mesa0 alias points at nonexistent node\n");
+
+    int bus = adt_path_offset(adt, "/arm-io");
+    if (bus < 0)
+        return 0;
+
+    ADT_FOREACH_CHILD(adt, bus)
+    {
+        int anode = adt_subnode_offset(adt, bus, "mesa");
+        if (anode < 0)
+            continue;
+
+        u32 len;
+        const u8 *blob = adt_getprop(adt, anode, "calibration-blob", &len);
+        /* "CALB" is the blob's magic; unprovisioned units have zeroes */
+        if (!blob || len < 0x200 || memcmp(blob + 0x10, "CALB", 4)) {
+            printf("ADT: Touch ID calibration not provisioned\n");
+            return 0;
+        }
+        if (fdt_setprop(dt, node, "apple,calibration-blob", blob, len) < 0)
+            bail("FDT: failed to set apple,calibration-blob\n");
+
+        const u8 *ratio = adt_getprop(adt, anode, "modulation-ratio", &len);
+        if (ratio && len == 8 && (ratio[0] || ratio[1]) &&
+            fdt_setprop(dt, node, "apple,modulation-ratio", ratio, len) < 0)
+            bail("FDT: failed to set apple,modulation-ratio\n");
+        return 0;
+    }
+    printf("ADT: Touch ID sensor not found\n");
+    return 0;
+}
+
+/*
  * The D2355 Lightning charger (A9X iPad Pro 9.7-inch and A10X iPad Pro 2) and
  * the D2231 (A9X iPad Pro 12.9-inch) scale their input-current limit by the
  * unit's calibration in the ADT's /charger node. Copy the table into the
@@ -3776,6 +3822,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_multitouch())
         return -1;
     if (dt_set_als())
+        return -1;
+    if (dt_set_mesa())
         return -1;
     if (dt_set_charger_calibration())
         return -1;
