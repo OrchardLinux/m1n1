@@ -1112,8 +1112,9 @@ bool main_storage_init(void)
 	apple_sftl_get_info(flash_sftl, &info);
 	flash_pages = info.disk_pages;
 	flash_map_runs = info.nr_runs;
-	printf("Storage: %u blocks of 4 KiB, %u map runs, ready after %lu ms\n", flash_pages,
-	       info.nr_runs, ticks_to_msecs(get_ticks() - start));
+	printf("Storage: %u blocks of 4 KiB, %u map runs, sequence %llu%s, ready after %lu ms\n",
+	       flash_pages, info.nr_runs, info.sequence, info.degraded ? ", degraded" : "",
+	       ticks_to_msecs(get_ticks() - start));
 	return true;
 }
 

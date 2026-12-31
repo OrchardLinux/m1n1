@@ -3381,7 +3381,8 @@ EXPORT_SYMBOL_GPL(apple_sftl_read);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
 	memset(info, 0, sizeof(*info));
-	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl->geo->writer;
+	info->degraded = sftl->vfl_degraded || sftl->context_degraded;
+	info->read_only = info->degraded || !sftl->geo->writer;
 	info->fenced_write = sftl->geo->fenced_write;
 	info->lpp = sftl->lpp;
 	info->logical_pages = sftl->geo->lpages;
