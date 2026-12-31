@@ -141,12 +141,12 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 			*geometry = g;
 			return 0;
 		}
-		/* iPad 3 (J1/J2/J2a) 32 GB PPN 1.6: 2 CAUs/CE, 2048 blocks, 4-byte rows. */
+		/* iPad 3 (J1/J2/J2a) 32 GB PPN 1.0.6 (020076P): 2 CAUs/CE, 2048 blocks, 3-byte rows. */
 		if (g.caus == 2 && g.cau_bits == 3 && g.blocks == 2048 &&
 		    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
 		    g.page_bits == 8) {
-			g.row_bytes = 4;
-			g.full_bytes = 8;
+			g.row_bytes = 3;
+			g.full_bytes = 7;
 			*geometry = g;
 			return 0;
 		}
@@ -155,13 +155,15 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 }
 
 /*
- * As in Linux, SanDisk's 1056-block package reports erased pages with
- * status 49 even when the data phase is not all FF. This follows the
- * package across controllers. Only the in-memory read buffer is cleared.
+ * As in Linux, SanDisk's 1056-block package and the 32 GB Hynix PPN 1.0.6
+ * 2048-block package can report erased pages with status 49 even when the
+ * data phase is not all FF. This follows the package across controllers.
+ * Only the in-memory read buffer is cleared.
  */
 static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
 {
-	return g->caus == 2 && g->blocks == 1056;
+	return (g->caus == 2 && g->blocks == 1056) ||
+	       (g->caus == 2 && g->blocks == 2048);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
