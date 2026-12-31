@@ -8,8 +8,10 @@ the 4 KiB blocks m1n1's main storage hands out. It is read-only.
 
 The code follows the read half of Orchard's Linux drivers. N42 uses the
 1056-block SanDisk profile, the A6 DDR read path and the 12H321 journal
-replay from OrchardLinux/linux b668ef6cdb4d. m1n1 reads pages one at a
-time and omits the Linux writer, reclamation and DMA scan cache:
+replay from OrchardLinux/linux b668ef6cdb4d. The iPhone 4s (N94, 32 GB,
+PPN 1.0.3) uses the 8 KiB package profile with the 3-byte row and the
+sftl_32gb_2064 layout from OrchardLinux/linux 854fad7e5588. m1n1 reads
+pages one at a time and omits the Linux writer, reclamation and DMA scan cache:
 
   apple-sftl-core.c       drivers/mtd/apple-sftl-core.c, from its start up to
                           and including apple_sftl_read(), followed by

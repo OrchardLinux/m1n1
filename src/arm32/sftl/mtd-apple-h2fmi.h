@@ -132,7 +132,15 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 			*geometry = g;
 			return 0;
 		}
-		/* iPad 3 (J1/J2/J2a) 64 GB PPN 1.3: 4 CAUs/CE, 2064 blocks, 3-byte rows. */
+		/*
+		 * iPad 3 (J1/J2/J2a) 64 GB PPN 1.3: 4 CAUs/CE, 2064 blocks, 3-byte rows.
+		 * The iPhone 4s's (N94) 32 GB PPN 1.0.3 package reports the same
+		 * parameters (caus 4, cau-bits 2, 2064 blocks, block-bits 12, 256 MLC
+		 * and 128 SLC pages, page-bits 8, 8224 raw bytes; read on the phone
+		 * 2026-12-30) with one CE a bus. Linux reads it with this row and
+		 * the 7-byte full address (OrchardLinux/linux 2abf24c6f4c0), the
+		 * VFL with the SLC bit above the CAU field, bit 22.
+		 */
 		if (g.caus == 4 && g.cau_bits == 2 && g.blocks == 2064 &&
 		    g.block_bits == 12 && g.pages == 256 && g.slc_pages == 128 &&
 		    g.page_bits == 8) {
@@ -289,7 +297,10 @@ static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
 #define H2FMI_ID_SIZE		8
 #define H2FMI_SDR_SECTOR	1028	/* a page unit moves as four sectors */
 
-/* Read ID answers "PPN" and the protocol version (PPN 1.3, 1.5 or 1.6). */
+/*
+ * Read ID answers "PPN" and the protocol version: 1.5 and 1.6, and 1.0.3 and
+ * 1.0.6 (the iPhone 4s's 32 GB package answers 50 50 4e 01 00 03).
+ */
 static inline bool h2fmi_ppn_id(const u8 *id)
 {
 	return !memcmp(id, "PPN", 3) && id[3] == 1 &&
