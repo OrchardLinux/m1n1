@@ -128,6 +128,7 @@ struct rtkit_dev {
     u32 syslog_cnt, syslog_size;
 
     bool crashed;
+    bool skip_ap_power_on;
 };
 
 struct syslog_log {
@@ -673,6 +674,11 @@ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep)
     return true;
 }
 
+void rtkit_set_skip_ap_power_on(rtkit_dev_t *rtk, bool skip)
+{
+    rtk->skip_ap_power_on = skip;
+}
+
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
     struct rtkit_message msg;
@@ -854,6 +860,11 @@ bool rtkit_boot(rtkit_dev_t *rtk)
         return false;
     }
 
+    if (rtk->skip_ap_power_on) {
+        rtk->ap_power = RTKIT_POWER_ON;
+        return true;
+    }
+
     /* this enables syslog */
     msg.msg =
         FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) | FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_ON);
@@ -969,6 +980,61 @@ bool rtkit_sleep(rtkit_dev_t *rtk)
         udelay(10000);
         if (rtk->iop_ops->cpu_running(rtk)) {
             rtkit_printf("IOP CPU still running after sleep stop request\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rtkit_sleep_iop_only(rtkit_dev_t *rtk)
+{
+    struct rtkit_message msg;
+
+    if (rtk->crashed)
+        return false;
+
+    msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
+              FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_SLEEP);
+    msg.ep = RTKIT_EP_MGMT;
+    if (!rtk->iop_ops->send(rtk, &msg)) {
+        rtkit_printf("unable to send IOP sleep message\n");
+        return false;
+    }
+    rtk->iop_power = 0xff;
+
+    u64 timeout = timeout_calculate(2000000);
+    while (!timeout_expired(timeout)) {
+        if (rtk->iop_power == RTKIT_POWER_SLEEP)
+            break;
+        struct rtkit_message rtk_msg;
+        int ret = rtkit_recv(rtk, &rtk_msg);
+        bool handled = false;
+
+        if (ret > 0) {
+            if (rtk->init_app_handler)
+                handled = rtk->init_app_handler(rtk, &rtk_msg);
+
+            if (!handled)
+                rtkit_printf(
+                    "unexpected message to non-system endpoint 0x%02x during IOP sleep: %lx\n",
+                    rtk_msg.ep, rtk_msg.msg);
+            continue;
+        } else if (ret < 0) {
+            rtkit_printf("IOP died during IOP-only sleep\n");
+            return false;
+        }
+    }
+    if (rtk->iop_power != RTKIT_POWER_SLEEP) {
+        rtkit_printf("IOP-only sleep acknowledgement timed out (iop_power=%#x)\n",
+                     rtk->iop_power);
+        return false;
+    }
+
+    rtk->iop_ops->cpu_stop(rtk);
+    if (rtk->iop_ops->cpu_running) {
+        udelay(10000);
+        if (rtk->iop_ops->cpu_running(rtk)) {
+            rtkit_printf("IOP CPU still running after IOP-only sleep stop request\n");
             return false;
         }
     }
