@@ -2,14 +2,17 @@
 //! The boot picker: one row per installed system, and iOS if it is still there.
 //!
 //! The volume keys choose, the power key starts, and the default starts by
-//! itself after a few seconds unless a volume key is pressed. A system's logo
+//! itself after a few seconds unless something is chosen. On a device whose
+//! touch screen is known (touch/), a tap starts a system, too. A system's logo
 //! is its boot splash, scaled down, so a system needs nothing new to be listed.
-//! This module holds the list, the keys' logic and the drawing; the C side
+//! This module holds the list, the logic and the drawing; the C side
 //! (bootmgr.c) reads the keys and starts what was chosen.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::bls::{self, Listing, Wanted};
+#[cfg(not(test))]
 use crate::println;
+use crate::touch;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -29,6 +32,9 @@ const TEXT: u32 = 0xffffff;
 const NAME_IDLE: u32 = 0xb4b4b4;
 const MUTED: u32 = 0x8a8a8a;
 const PROBLEM: u32 = 0xf7768e;
+
+/// The largest touch program taken from the boot partition.
+const TOUCH_FILE_MOST: usize = 1024 * 1024;
 
 pub const KEY_UP: u32 = 1;
 pub const KEY_DOWN: u32 = 2;
@@ -370,12 +376,28 @@ pub enum Action {
     Restart,
 }
 
+/// What the finger on the screen does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finger {
+    None,
+    /// It came down on this row and is still there: lifting it starts it.
+    On(usize),
+    /// It came down elsewhere, or has left its row: it does nothing more.
+    Lost,
+}
+
 pub struct Picker {
     layout: Layout,
     rows: Vec<Row>,
     selected: usize,
-    /// A key has moved the selection, so a long list now turns around it.
-    moved: bool,
+    /// The row that a key has moved the selection to: a long list turns around
+    /// it. A touch doesn't move the rows under the finger.
+    around: Option<usize>,
+    /// The touch screen can be used.
+    touch: bool,
+    finger: Finger,
+    /// The touch chip's program, if the boot partition has it.
+    touch_file: Option<Vec<u8>>,
     /// When the default starts, in milliseconds, set by the first poll.
     deadline: Option<u64>,
     seconds: Option<u32>,
@@ -446,6 +468,8 @@ pub struct Start {
     pub held: bool,
     /// The default was started without the picker, and didn't load.
     pub failed: bool,
+    /// The touch chip's program on the boot partition, if this device needs it.
+    pub touch_file: Option<&'static str>,
 }
 
 /// Whether the picker opens, and the seconds until the default starts by
@@ -531,9 +555,14 @@ impl Picker {
                     problem: None,
                 });
             }
-            Ok(Some((rows, seconds)))
+            let touch_file = start.touch_file.and_then(|path| {
+                bls::read_whole(dir, path, TOUCH_FILE_MOST)
+                    .map_err(|problem| println!("picker: no touch: {}", problem))
+                    .ok()
+            });
+            Ok(Some((rows, seconds, touch_file)))
         })?;
-        let Some((rows, seconds)) = opened else {
+        let Some((rows, seconds, touch_file)) = opened else {
             return Ok(None);
         };
         let column = layout.px(layout.list_width);
@@ -541,7 +570,11 @@ impl Picker {
             layout,
             rows,
             selected: 0,
-            moved: false,
+            around: None,
+            touch: false,
+            // A finger that is there from the start counts once lifted
+            finger: Finger::Lost,
+            touch_file,
             deadline: None,
             seconds,
             help: start.keys,
@@ -579,11 +612,96 @@ impl Picker {
         self.dirty = true;
     }
 
-    fn choose(&mut self, step: usize) {
-        self.selected = (self.selected + step) % self.rows.len();
-        self.moved = true;
+    fn select(&mut self, row: usize) {
+        self.selected = row;
         self.seconds = None;
         self.dirty = true;
+    }
+
+    fn choose(&mut self, step: usize) {
+        self.select((self.selected + step) % self.rows.len());
+        self.around = Some(self.selected);
+    }
+
+    /// Whether the touch screen can be used.
+    pub fn set_touch(&mut self, ready: bool) {
+        self.dirty |= self.touch != ready;
+        self.touch = ready;
+        if !ready {
+            self.finger = Finger::Lost;
+        }
+    }
+
+    /// One look at the finger: the pixel under it, if there is one. A row is
+    /// selected as soon as it is touched, and starts when the finger leaves
+    /// the glass without having left the row. A finger that misses the rows
+    /// stops the countdown, too: somebody is there to choose.
+    pub fn touch(&mut self, at: Option<(usize, usize)>) -> Action {
+        let row = at.and_then(|at| self.row_at(at));
+        let (before, touching) = (self.finger, at.is_some());
+        self.finger = match (before, row) {
+            _ if !touching => Finger::None,
+            (Finger::None, Some(row)) => {
+                self.select(row);
+                Finger::On(row)
+            }
+            (Finger::None, None) => {
+                self.dirty |= self.seconds.take().is_some();
+                Finger::Lost
+            }
+            (Finger::On(old), Some(row)) if old == row => before,
+            _ => Finger::Lost,
+        };
+        match before {
+            Finger::On(row) if !touching && row == self.selected => self.start(),
+            _ => Action::None,
+        }
+    }
+
+    fn row_at(&self, (x, y): (usize, usize)) -> Option<usize> {
+        let l = self.layout;
+        let left = (l.width - self.canvas.width) / 2;
+        if y >= l.list_height() || !(left..left + self.canvas.width).contains(&x) {
+            return None;
+        }
+        let under = |top: i32| (top..top + l.px(l.row) as i32).contains(&(y as i32));
+        self.places().iter().find(|p| under(p.1)).map(|p| p.0)
+    }
+
+    /// The rows on the screen, and where their tops are.
+    fn places(&self) -> Vec<(usize, i32)> {
+        let l = self.layout;
+        let (area, row) = (l.list_height(), l.px(l.row));
+        let count = self.rows.len();
+        if count * row <= area {
+            let top = (area - count * row) / 2;
+            return (0..count).map(|i| (i, (top + i * row) as i32)).collect();
+        }
+        let Some(around) = self.around else {
+            // A long list opens with the default at the top
+            let tops = (l.px(16)..area).step_by(row).map(|y| y as i32);
+            return (0..count).zip(tops).collect();
+        };
+        // and then turns around the selection.
+        let middle = (area - row) as i32 / 2;
+        let before = (middle as usize).div_ceil(row);
+        (0..=2 * before)
+            .map(|k| {
+                let i = (around + k + count * before - before) % count;
+                (i, middle + (k as i32 - before as i32) * row as i32)
+            })
+            .collect()
+    }
+
+    fn start(&mut self) -> Action {
+        if self.rows[self.selected].problem.is_some() {
+            return Action::None;
+        }
+        self.seconds = None;
+        match self.entry() {
+            Some(_) => Action::Start,
+            None => Action::Restart,
+        }
     }
 
     /// One look at the keys (`KEY_*` bits), every few milliseconds.
@@ -622,13 +740,10 @@ impl Picker {
             }
             start |= left == 0;
         }
-        if !start || self.rows[self.selected].problem.is_some() {
-            return Action::None;
-        }
-        self.seconds = None;
-        match self.entry() {
-            Some(_) => Action::Start,
-            None => Action::Restart,
+        if start {
+            self.start()
+        } else {
+            Action::None
         }
     }
 
@@ -639,46 +754,33 @@ impl Picker {
         }
         let l = self.layout;
         self.canvas.pixels.fill(BACKGROUND);
-        let (area, row) = (l.list_height(), l.px(l.row));
-        let count = self.rows.len();
-        if count * row <= area {
-            let top = (area - count * row) / 2;
-            for i in 0..count {
-                self.draw_row(i, (top + i * row) as i32);
-            }
-        } else if !self.moved {
-            // A long list opens with the default at the top
-            for (i, y) in (l.px(16)..area).step_by(row).enumerate().take(count) {
-                self.draw_row(i, y as i32);
-            }
-        } else {
-            // and then turns around the selection.
-            let middle = (area - row) as i32 / 2;
-            let before = (middle as usize).div_ceil(row);
-            for k in 0..=2 * before {
-                let i = (self.selected + k + count * before - before) % count;
-                self.draw_row(i, middle + (k as i32 - before as i32) * row as i32);
-            }
+        for (i, y) in self.places() {
+            self.draw_row(i, y);
         }
 
-        if self.help {
-            let keys = match self.rows[self.selected].problem {
-                None => "Volume: choose   Power: start",
-                Some(_) => "Volume: choose",
-            };
+        if self.help || self.touch {
+            let keys = self.help_text();
             let size = l.px(l.small_size);
             let x = self
                 .canvas
                 .width
                 .saturating_sub(self.text.width(keys, size))
                 / 2;
-            let y = area + (l.px(l.help) - line(size)) / 2;
+            let y = l.list_height() + (l.px(l.help) - line(size)) / 2;
             let clip = self.canvas.height;
             self.text
                 .draw(&mut self.canvas, keys, (x, y as i32), size, clip, MUTED);
         }
         let left = (l.width - self.canvas.width) / 2;
         Some((left, self.canvas.width, &self.canvas.pixels))
+    }
+
+    fn help_text(&self) -> &'static str {
+        match (self.touch, self.rows[self.selected].problem) {
+            (true, _) => "Tap a system, or use the buttons",
+            (false, None) => "Volume: choose   Power: start",
+            (false, Some(_)) => "Volume: choose",
+        }
     }
 
     fn draw_row(&mut self, i: usize, y: i32) {
@@ -734,6 +836,12 @@ extern "C" {
     fn bootmgr_paint_picker(x: u32, width: u32, height: u32, pixels: *const c_void);
 }
 
+/// The picker and, if the device has one we know, its touch screen.
+pub struct Open {
+    picker: Picker,
+    touch: touch::Screen,
+}
+
 /// Opens the picker on main storage, which the caller has initialised. `apple`
 /// is the name of the device's own system; the rest is `Start`. Returns NULL if
 /// the picker has no reason to open.
@@ -745,13 +853,21 @@ pub unsafe extern "C" fn rust_picker_open(
     keys: bool,
     held: bool,
     failed: bool,
-) -> *mut Picker {
+) -> *mut Open {
     let apple = unsafe { CStr::from_ptr(apple) }.to_str().unwrap_or("iOS");
     let devicetree = unsafe { bls::wanted(core::ptr::null()) };
     let screen = (width as usize, height as usize);
-    let start = Start { keys, held, failed };
+    let start = Start {
+        keys,
+        held,
+        failed,
+        touch_file: touch::file(),
+    };
     match Picker::open(bls::open_main_storage, devicetree, screen, apple, start) {
-        Ok(Some(picker)) => Box::into_raw(Box::new(picker)),
+        Ok(Some(mut picker)) => {
+            let touch = touch::Screen::new(picker.touch_file.take(), screen);
+            Box::into_raw(Box::new(Open { picker, touch }))
+        }
         Ok(None) => core::ptr::null_mut(),
         Err(problem) => {
             println!("picker: {}", problem);
@@ -760,12 +876,21 @@ pub unsafe extern "C" fn rust_picker_open(
     }
 }
 
-/// Handles the keys and paints what changed. Returns 0, 1 to start the entry
+/// Handles the keys and touches and paints what changed. Returns 0, 1 to start the entry
 /// `rust_picker_entry` names, or 2 to restart into iOS.
 #[no_mangle]
-pub unsafe extern "C" fn rust_picker_poll(picker: *mut Picker, now: u64, keys: u32) -> c_int {
-    let picker = unsafe { &mut *picker };
-    let action = picker.poll(now, keys);
+pub unsafe extern "C" fn rust_picker_poll(open: *mut Open, now: u64, keys: u32) -> c_int {
+    let Open { picker, touch } = unsafe { &mut *open };
+    let finger = touch.poll();
+    picker.set_touch(touch.ready());
+    let mut action = picker.poll(now, keys);
+    if action == Action::None && touch.ready() {
+        action = picker.touch(finger);
+    }
+    if action != Action::None {
+        // Linux and iOS expect the chip without power
+        touch.shutdown();
+    }
     let height = picker.canvas.height as u32;
     if let Some((x, width, pixels)) = picker.draw() {
         let pixels = pixels.as_ptr() as *const c_void;
@@ -780,18 +905,15 @@ pub unsafe extern "C" fn rust_picker_poll(picker: *mut Picker, now: u64, keys: u
 
 /// Whether the default is about to start by itself.
 #[no_mangle]
-pub unsafe extern "C" fn rust_picker_counting(picker: *const Picker) -> bool {
-    unsafe { &*picker }.counting()
+pub unsafe extern "C" fn rust_picker_counting(open: *const Open) -> bool {
+    unsafe { &*open }.picker.counting()
 }
 
 /// Copies the selected entry's id into `id`; false if it doesn't fit.
 #[no_mangle]
-pub unsafe extern "C" fn rust_picker_entry(
-    picker: *const Picker,
-    id: *mut u8,
-    size: usize,
-) -> bool {
-    let entry = unsafe { &*picker }.entry().unwrap_or_default().as_bytes();
+pub unsafe extern "C" fn rust_picker_entry(open: *const Open, id: *mut u8, size: usize) -> bool {
+    let picker = &unsafe { &*open }.picker;
+    let entry = picker.entry().unwrap_or_default().as_bytes();
     if entry.is_empty() || entry.len() >= size {
         return false;
     }
@@ -803,13 +925,15 @@ pub unsafe extern "C" fn rust_picker_entry(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_picker_failed(picker: *mut Picker) {
-    unsafe { &mut *picker }.failed();
+pub unsafe extern "C" fn rust_picker_failed(open: *mut Open) {
+    let open = unsafe { &mut *open };
+    open.picker.failed();
+    open.touch.restart();
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_picker_free(picker: *mut Picker) {
-    drop(unsafe { Box::from_raw(picker) });
+pub unsafe extern "C" fn rust_picker_free(open: *mut Open) {
+    drop(unsafe { Box::from_raw(open) });
 }
 
 #[cfg(test)]
@@ -902,6 +1026,7 @@ mod tests {
             keys: true,
             held,
             failed,
+            touch_file: Some("/apple/touch.z2fw"),
         };
         Picker::open(open, Wanted::Board("j71b"), screen, apple, start).unwrap()
     }
@@ -1034,6 +1159,97 @@ mod tests {
         assert_eq!(picker.selected, 0);
         press(&mut picker, 60_500, KEY_UP);
         assert_eq!(picker.selected, 2);
+    }
+
+    /// The middle of a row on the screen.
+    fn middle(picker: &Picker, i: usize) -> Option<(usize, usize)> {
+        let l = picker.layout;
+        let place = picker.places().into_iter().find(|p| p.0 == i && p.1 >= 0);
+        let (_, top) = place.unwrap_or_else(|| panic!("{} is not on the screen", i));
+        Some((l.width / 2, top as usize + l.px(l.row) / 2))
+    }
+
+    fn tap(picker: &mut Picker, i: usize) -> Action {
+        assert_eq!(picker.touch(None), Action::None);
+        assert_eq!(picker.touch(middle(picker, i)), Action::None);
+        assert_eq!(picker.selected, i);
+        picker.touch(None)
+    }
+
+    fn open_touch(systems: &[System], screen: (usize, usize)) -> Picker {
+        let mut picker = open(&systems_disk(systems, "", true), screen, "iPadOS").unwrap();
+        assert!(picker.touch_file.is_none());
+        picker.set_touch(true);
+        picker
+    }
+
+    #[test]
+    fn a_tap_starts_the_system_under_it() {
+        for screen in [IPAD, IPOD] {
+            let mut picker = open_touch(&[installed("Omarchy A"), installed("Debian")], screen);
+            assert_eq!(tap(&mut picker, 1), Action::Start);
+            assert_eq!(picker.entry(), Some("s01-7.4.0"));
+            assert!(!picker.counting());
+            assert_eq!(tap(&mut picker, 2), Action::Restart);
+            assert_eq!(tap(&mut picker, 0), Action::Start);
+        }
+    }
+
+    #[test]
+    fn a_finger_that_slides_away_or_was_there_before_starts_nothing() {
+        let mut picker = open_touch(&[installed("Omarchy A"), installed("Debian")], IPAD);
+        let (first, second) = (middle(&picker, 0), middle(&picker, 1));
+        // There since before the picker opened
+        assert_eq!(picker.touch(second), Action::None);
+        assert_eq!((picker.touch(None), picker.selected), (Action::None, 0));
+        assert!(picker.counting());
+        // A finger beside the rows stops the countdown, but chooses nothing
+        assert_eq!(picker.touch(Some((768, 2047))), Action::None);
+        assert!(!picker.counting());
+        assert_eq!((picker.touch(None), picker.selected), (Action::None, 0));
+        // Onto another row, and back
+        for at in [first, second, first, None] {
+            assert_eq!(picker.touch(at), Action::None);
+        }
+        // Beside the list
+        for at in [Some((0, 1000)), Some((768, 2047)), Some((768, 10)), None] {
+            assert_eq!(picker.touch(at), Action::None);
+        }
+        // The chip fails while the finger is down
+        picker.touch(first);
+        picker.set_touch(false);
+        picker.set_touch(true);
+        assert_eq!(picker.touch(None), Action::None);
+        // A key chooses another one meanwhile
+        picker.touch(first);
+        press(&mut picker, 0, KEY_DOWN);
+        assert_eq!(picker.touch(None), Action::None);
+    }
+
+    #[test]
+    fn a_tapped_system_that_cannot_start_says_why() {
+        let mut broken = installed("Omarchy A");
+        broken.kernel = false;
+        let mut picker = open_touch(&[installed("Debian"), broken], IPAD);
+        assert_eq!(tap(&mut picker, 1), Action::None);
+        assert!(picker.rows[1].problem.is_some());
+    }
+
+    #[test]
+    fn a_touch_never_moves_a_long_list() {
+        let systems: Vec<System> = (0..30).map(|_| installed("System")).collect();
+        for moved in [false, true] {
+            let mut picker = open_touch(&systems, IPAD);
+            if moved {
+                press(&mut picker, 0, KEY_DOWN);
+            }
+            let before = picker.places();
+            assert_eq!(tap(&mut picker, 4), Action::Start);
+            assert_eq!(picker.places(), before);
+            // The keys go on from the row touched
+            press(&mut picker, 0, KEY_DOWN);
+            assert_eq!((picker.selected, picker.around), (5, Some(5)));
+        }
     }
 
     #[test]
