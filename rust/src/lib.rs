@@ -29,6 +29,8 @@ pub mod lwvm;
 pub mod picker;
 pub mod print;
 #[cfg(feature = "chainload")]
+pub mod spi;
+#[cfg(feature = "chainload")]
 pub mod storage;
 pub mod usb4;
 
