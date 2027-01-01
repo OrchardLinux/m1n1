@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The boot picker: one large tile per installed system, and iOS if it is still
-//! there.
+//! there. Below them are smaller tiles for recovery mode and for switching off.
 //!
 //! A tap starts a system. The volume keys choose and the power key starts, too,
 //! and the default starts by itself after a few seconds unless something is
@@ -10,6 +10,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::bls::{self, Listing, Wanted};
+use crate::power;
 #[cfg(not(test))]
 use crate::println;
 use crate::touch;
@@ -45,6 +46,10 @@ pub const KEY_START: u32 = 4;
 const REPEAT_DELAY: u64 = 500;
 const REPEAT_EVERY: u64 = 150;
 
+/// Milliseconds after a page was opened or closed in which a finger counts for
+/// nothing: the second of two quick taps is meant for the page before.
+const PAGE_SETTLES: u64 = 400;
+
 /// Sizes in points, `scale` pixels each.
 #[derive(Clone, Copy)]
 struct Layout {
@@ -67,13 +72,15 @@ struct Layout {
     logo_y: usize,
     name_y: usize,
     note_y: usize,
+    title_size: usize,
     name_size: usize,
     small_size: usize,
-    /// The bottom of the screen: the help line and a small tile.
+    /// The bottom of the screen: the help line and the small tiles.
     footer: usize,
     bar_y: usize,
     bar_height: usize,
     bar_width: usize,
+    bar_icon: usize,
 }
 
 impl Layout {
@@ -100,12 +107,14 @@ impl Layout {
                 logo_y: 88,
                 name_y: 156,
                 note_y: 188,
+                title_size: 28,
                 name_size: 20,
                 small_size: 14,
                 footer: 164,
                 bar_y: 44,
                 bar_height: 72,
                 bar_width: 216,
+                bar_icon: 24,
             });
         }
         let scale = (short + 187) / 375;
@@ -125,12 +134,14 @@ impl Layout {
             logo_y: 50,
             name_y: 90,
             note_y: 114,
+            title_size: 20,
             name_size: 16,
             small_size: 13,
             footer: 120,
             bar_y: 32,
             bar_height: 60,
             bar_width: (points - 2 * 16 - 2 * 12) / 3,
+            bar_icon: 0,
         })
     }
 
@@ -352,6 +363,41 @@ impl Canvas {
             });
         }
     }
+
+    /// A drawing in a square of `size` pixels; `inside` gets positions of
+    /// -1000 to 1000 from its middle.
+    fn icon(
+        &mut self,
+        (x, y): (usize, usize),
+        size: usize,
+        color: u32,
+        inside: fn(i32, i32) -> bool,
+    ) {
+        let place = |v: i32| v * 250 / size as i32 - 1000;
+        for dy in 0..size {
+            for dx in 0..size {
+                let alpha = coverage(dx, dy, |sx, sy| inside(place(sx), place(sy)));
+                self.put((x + dx) as i32, (y + dy) as i32, |under| {
+                    mix(under, color, alpha)
+                });
+            }
+        }
+    }
+}
+
+/// The usual sign for on and off: a ring, open at the top, with a line in it.
+fn power_icon(x: i32, y: i32) -> bool {
+    let line = x.abs() <= 100 && (-950..=50).contains(&y);
+    let distance = x * x + (y - 80) * (y - 80);
+    let ring = (680 * 680..=870 * 870).contains(&distance);
+    line || ring && !(y < 80 && x.abs() < 330)
+}
+
+/// An arrow down to a line: something is put onto the device.
+fn recovery_icon(x: i32, y: i32) -> bool {
+    let line = x.abs() <= 100 && (-900..=300).contains(&y);
+    let head = (-50..=450).contains(&y) && x.abs() <= 450 - y;
+    line || head || x.abs() <= 750 && (700..=880).contains(&y)
 }
 
 struct Type {
@@ -501,6 +547,9 @@ pub enum Action {
     Start,
     /// Restart the device, into iOS.
     Restart,
+    /// The same, for somebody who holds the Home button for recovery mode.
+    Recovery,
+    PowerOff,
 }
 
 /// What can be chosen.
@@ -509,6 +558,51 @@ enum Item {
     System(usize),
     /// Shows the systems that didn't fit.
     More,
+    Recovery,
+    PowerOff,
+    /// On the pages behind the last two: do it, or go back.
+    Confirm,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The systems, `More` of them each time.
+    Systems(usize),
+    Recovery,
+    PowerOff,
+}
+
+impl Page {
+    /// Title, text and what the button says. The longest line has to fit an
+    /// iPod's screen.
+    fn text(&self) -> Option<(&'static str, &'static [&'static str], &'static str)> {
+        match self {
+            Page::Systems(_) => None,
+            Page::Recovery => Some((
+                "Restart into recovery",
+                &[
+                    "1. Connect the iPad to a computer.",
+                    "2. Hold the Home button.",
+                    "3. Keep holding it and tap Restart.",
+                    "4. Let go when a cable appears.",
+                    "",
+                    "This changes nothing on the iPad.",
+                ],
+                "Restart",
+            )),
+            Page::PowerOff => Some((
+                "Switch the iPad off?",
+                &[
+                    "The top button starts it again.",
+                    "",
+                    "Connecting a cable later can",
+                    "start it, too.",
+                ],
+                "Power off",
+            )),
+        }
+    }
 }
 
 /// What the finger on the screen does.
@@ -524,14 +618,18 @@ enum Finger {
 pub struct Picker {
     layout: Layout,
     rows: Vec<Row>,
-    /// The systems shown are these, `per_page` of them each time.
-    page: usize,
+    page: Page,
     selected: Item,
     /// The system chosen last.
     system: usize,
+    recovery: bool,
+    power_off: bool,
     /// The touch screen can be used.
     touch: bool,
     finger: Finger,
+    /// The time of the last poll, and from when on a finger counts again.
+    now: u64,
+    touch_from: u64,
     /// The touch chip's program, if the boot partition has it.
     touch_file: Option<Vec<u8>>,
     /// When the default starts, in milliseconds, set by the first poll.
@@ -619,6 +717,10 @@ pub struct Start {
     pub failed: bool,
     /// The touch chip's program on the boot partition, if this device needs it.
     pub touch_file: Option<&'static str>,
+    /// Holding the Home button in a restart leads to recovery mode.
+    pub recovery: bool,
+    /// The device can be switched off from here.
+    pub power_off: bool,
 }
 
 /// Whether the picker opens, and the seconds until the default starts by
@@ -717,12 +819,16 @@ impl Picker {
         let mut picker = Picker {
             layout,
             rows,
-            page: 0,
+            page: Page::Systems(0),
             selected: Item::System(0),
             system: 0,
+            recovery: start.recovery,
+            power_off: start.power_off,
             touch: false,
             // A finger that is there from the start counts once lifted
             finger: Finger::Lost,
+            now: 0,
+            touch_from: 0,
             touch_file,
             deadline: None,
             seconds,
@@ -762,28 +868,50 @@ impl Picker {
         self.dirty = true;
     }
 
+    /// What the volume keys go through.
+    fn choices(&self) -> Vec<Item> {
+        if self.page.text().is_some() {
+            return vec![Item::Confirm, Item::Back];
+        }
+        let extra = [
+            (self.recovery, Item::Recovery),
+            (self.power_off, Item::PowerOff),
+        ];
+        let extra = extra.into_iter().filter(|e| e.0).map(|e| e.1);
+        (0..self.rows.len())
+            .map(Item::System)
+            .chain(extra)
+            .collect()
+    }
+
     fn select(&mut self, item: Item) {
         self.selected = item;
         if let Item::System(i) = item {
             self.system = i;
-            self.page = i / self.per_page();
+            self.page = Page::Systems(i / self.per_page());
         }
         self.seconds = None;
         self.dirty = true;
     }
 
     fn step(&mut self, back: bool) {
-        let step = if back { self.rows.len() - 1 } else { 1 };
-        let at = match self.selected {
-            Item::System(i) => (i + step) % self.rows.len(),
-            // Down to the first system that it showed
-            Item::More => self.system,
-        };
-        self.select(Item::System(at));
+        let choices = self.choices();
+        let at = choices.iter().position(|&c| c == self.selected);
+        let step = if back { choices.len() - 1 } else { 1 };
+        // From "More", down to the first system that it showed
+        let at = at.map_or(self.system, |at| (at + step) % choices.len());
+        self.select(choices[at]);
+    }
+
+    fn turn_to(&mut self, page: Page, selected: Item) {
+        self.touch_from = self.now + PAGE_SETTLES;
+        self.page = page;
+        self.select(selected);
     }
 
     /// One look at the keys (`KEY_*` bits), every few milliseconds.
     pub fn poll(&mut self, now: u64, sample: u32) -> Action {
+        self.now = now;
         // Two equal samples in a row are a key that has stopped bouncing.
         let stable = if sample == self.sample {
             sample
@@ -835,10 +963,21 @@ impl Picker {
                     None => Action::Restart,
                 };
             }
+            Item::Confirm if self.page == Page::PowerOff => return Action::PowerOff,
+            Item::Confirm => return Action::Recovery,
             Item::More => {
                 let first = (self.system / self.per_page() + 1) * self.per_page();
                 let first = if first < self.rows.len() { first } else { 0 };
                 self.select(Item::System(first));
+            }
+            Item::Recovery => self.turn_to(Page::Recovery, Item::Back),
+            Item::PowerOff => self.turn_to(Page::PowerOff, Item::Back),
+            Item::Back => {
+                let from = match self.page {
+                    Page::PowerOff => Item::PowerOff,
+                    _ => Item::Recovery,
+                };
+                self.turn_to(Page::Systems(self.system / self.per_page()), from);
             }
         }
         Action::None
@@ -862,6 +1001,7 @@ impl Picker {
         let (before, touching) = (self.finger, at.is_some());
         self.finger = match (before, item) {
             _ if !touching => Finger::None,
+            (Finger::None, _) if self.now < self.touch_from => Finger::Lost,
             (Finger::None, Some(item)) => {
                 self.select(item);
                 Finger::On(item)
@@ -892,8 +1032,14 @@ impl Picker {
     /// Everything on the screen that can be chosen, and where it is.
     fn places(&self) -> Vec<(Item, Area)> {
         let l = self.layout;
+        let Page::Systems(page) = self.page else {
+            let y = (l.footer_top() + self.page_height()) / 2 - l.px(l.bar_height);
+            let width = l.bar_width.max(120);
+            let areas = l.across(2, width, l.bar_height, y);
+            return [Item::Confirm, Item::Back].into_iter().zip(areas).collect();
+        };
         let (count, per_page) = (self.rows.len(), self.per_page());
-        let first = self.page * per_page;
+        let first = page * per_page;
         let on_page = (count - first).min(per_page);
         // Four look better as two and two
         let columns = match (count, l.grid()) {
@@ -910,12 +1056,36 @@ impl Picker {
             out.extend(items.map(Item::System).zip(areas));
             top += row + gap;
         }
-        if count > per_page {
-            let y = l.footer_top() + l.px(l.bar_y);
-            let areas = l.across(1, l.bar_width, l.bar_height, y);
-            out.extend(areas.into_iter().map(|area| (Item::More, area)));
-        }
+        let bar: Vec<Item> = [
+            (count > per_page, Item::More),
+            (self.recovery, Item::Recovery),
+            (self.power_off, Item::PowerOff),
+        ]
+        .into_iter()
+        .filter(|b| b.0)
+        .map(|b| b.1)
+        .collect();
+        let y = l.footer_top() + l.px(l.bar_y);
+        let areas = l.across(bar.len(), l.bar_width, l.bar_height, y);
+        out.extend(bar.into_iter().zip(areas));
         out
+    }
+
+    /// The height of a page's title, text and buttons.
+    fn page_height(&self) -> usize {
+        let l = self.layout;
+        let lines = self.page.text().map_or(0, |t| t.1.len());
+        line(l.px(l.title_size)) + l.px(24 + 32 + l.bar_height) + lines * self.page_line()
+    }
+
+    fn page_line(&self) -> usize {
+        let l = self.layout;
+        line(l.px(self.page_size())) + l.px(6)
+    }
+
+    /// The size of a page's text.
+    fn page_size(&self) -> usize {
+        (self.layout.name_size - 2).min(self.layout.small_size + 4)
     }
 
     /// The part of the screen to paint, if something changed.
@@ -928,6 +1098,7 @@ impl Picker {
         for (item, area) in self.places() {
             self.draw_item(item, area);
         }
+        self.draw_page();
         if self.help {
             let help = self.help_text();
             let size = l.px(l.small_size);
@@ -970,14 +1141,36 @@ impl Picker {
     }
 
     fn help_text(&self) -> &'static str {
-        let broken = match self.selected {
-            Item::System(i) => self.rows[i].problem.is_some(),
-            Item::More => false,
+        let startable = match self.selected {
+            Item::System(i) => self.rows[i].problem.is_none(),
+            _ => true,
         };
-        match (self.touch, broken) {
-            (true, _) => "Tap a system, or use the buttons",
-            (false, false) => "Volume: choose   Power: start",
-            (false, true) => "Volume: choose",
+        match (self.touch, self.page, startable) {
+            (true, Page::Systems(_), _) => "Tap a system, or use the buttons",
+            (true, _, _) => "Tap, or use the buttons",
+            (false, _, true) => "Volume: choose   Power: start",
+            (false, _, false) => "Volume: choose",
+        }
+    }
+
+    fn draw_page(&mut self) {
+        let l = self.layout;
+        let Some((title, lines, _)) = self.page.text() else {
+            return;
+        };
+        let mut y = l.footer_top().saturating_sub(self.page_height()) / 2;
+        let (size, middle) = (l.px(l.title_size), l.width / 2);
+        self.text
+            .centred(&mut self.canvas, title, (middle, y), l.width, size, TEXT);
+        y += line(size) + l.px(24);
+        let size = l.px(self.page_size());
+        // As one block, so that the numbers are below each other
+        let widths = lines.iter().map(|t| self.text.width(t, size));
+        let x = middle.saturating_sub(widths.max().unwrap_or(0) / 2);
+        for text in lines {
+            self.text
+                .draw(&mut self.canvas, text, (x, y), size, NAME_IDLE);
+            y += self.page_line();
         }
     }
 
@@ -994,18 +1187,41 @@ impl Picker {
             self.canvas.tile(area, radius, TILE);
         }
         let color = if selected { TEXT } else { NAME_IDLE };
-        match item {
-            Item::System(i) => self.draw_system(i, area, color),
-            Item::More => {
-                let size = l.px(l.small_size);
-                let at = (
-                    area.x + area.width / 2,
-                    area.y + (area.height - line(size)) / 2,
-                );
-                self.text
-                    .centred(&mut self.canvas, "More", at, area.width, size, color);
-            }
+        let small: (&str, Option<fn(i32, i32) -> bool>) = match item {
+            Item::System(i) => return self.draw_system(i, area, color),
+            Item::More => ("More", None),
+            Item::Recovery => ("Recovery", Some(recovery_icon)),
+            Item::PowerOff => ("Power off", Some(power_icon)),
+            Item::Confirm => (self.page.text().map_or("", |t| t.2), None),
+            Item::Back => ("Back", None),
+        };
+        self.draw_small(small, area, color);
+    }
+
+    /// A small tile: an icon, if there is room for it, and a word.
+    fn draw_small(
+        &mut self,
+        (name, icon): (&str, Option<fn(i32, i32) -> bool>),
+        area: Area,
+        color: u32,
+    ) {
+        let l = self.layout;
+        let size = match l.bar_icon {
+            0 => l.px(l.small_size),
+            _ => l.px(l.name_size - 2),
+        };
+        let icon = icon.filter(|_| l.bar_icon > 0);
+        let icon_size = l.px(l.bar_icon);
+        let before = icon.map_or(0, |_| icon_size + l.px(12));
+        let name = self.text.fit(name, size, area.width - l.px(8) - before);
+        let width = before + self.text.width(&name, size);
+        let x = area.x + (area.width - width) / 2;
+        if let Some(icon) = icon {
+            let y = area.y + (area.height - icon_size) / 2;
+            self.canvas.icon((x, y), icon_size, color, icon);
         }
+        let at = (x + before, area.y + (area.height - line(size)) / 2);
+        self.text.draw(&mut self.canvas, &name, at, size, color);
     }
 
     fn draw_system(&mut self, i: usize, area: Area, color: u32) {
@@ -1074,6 +1290,9 @@ pub unsafe extern "C" fn rust_picker_open(
         held,
         failed,
         touch_file: touch::file(),
+        // So far only for the devices that power.rs knows
+        recovery: power::known(),
+        power_off: power::known(),
     };
     match Picker::open(bls::open_main_storage, devicetree, screen, apple, start) {
         Ok(Some(mut picker)) => {
@@ -1089,7 +1308,8 @@ pub unsafe extern "C" fn rust_picker_open(
 }
 
 /// Handles the keys and touches and paints what changed. Returns 0, 1 to start
-/// the entry `rust_picker_entry` names, or 2 to restart into iOS.
+/// the entry `rust_picker_entry` names, 2 to restart into iOS, 3 the same for
+/// recovery mode, or 4 to switch the device off.
 #[no_mangle]
 pub unsafe extern "C" fn rust_picker_poll(open: *mut Open, now: u64, keys: u32) -> c_int {
     let Open { picker, touch } = unsafe { &mut *open };
@@ -1113,6 +1333,8 @@ pub unsafe extern "C" fn rust_picker_poll(open: *mut Open, now: u64, keys: u32) 
         Action::None => 0,
         Action::Start => 1,
         Action::Restart => 2,
+        Action::Recovery => 3,
+        Action::PowerOff => 4,
     }
 }
 
@@ -1244,6 +1466,7 @@ mod tests {
             held,
             failed,
             touch_file: Some("/apple/touch.z2fw"),
+            ..Start::default()
         };
         Picker::open(open, Wanted::Board("j71b"), screen, apple, start).unwrap()
     }
@@ -1386,6 +1609,8 @@ mod tests {
     }
 
     fn tap_item(picker: &mut Picker, item: Item) -> Action {
+        let now = picker.now + PAGE_SETTLES;
+        assert_eq!(picker.poll(now, 0), Action::None);
         assert_eq!(picker.touch(None), Action::None);
         assert_eq!(picker.touch(middle(picker, item)), Action::None);
         assert_eq!(picker.selected, item);
@@ -1396,10 +1621,12 @@ mod tests {
         tap_item(picker, Item::System(i))
     }
 
-    /// With touch.
+    /// With touch, and with the tiles for recovery and off.
     fn open_full(systems: &[System], screen: (usize, usize)) -> Picker {
         let mut picker = open(&systems_disk(systems, "", true), screen, "iPadOS").unwrap();
         picker.set_touch(true);
+        picker.recovery = true;
+        picker.power_off = true;
         picker
     }
 
@@ -1421,6 +1648,111 @@ mod tests {
     ];
 
     #[test]
+    fn power_off_and_recovery_ask_first() {
+        let systems = [installed("Omarchy A"), installed("Debian")];
+        for (item, action) in [
+            (Item::Recovery, Action::Recovery),
+            (Item::PowerOff, Action::PowerOff),
+        ] {
+            let mut picker = open_full(&systems, IPAD);
+            assert_eq!(tap_item(&mut picker, item), Action::None);
+            assert!(!picker.counting() && picker.page.text().is_some());
+            assert_eq!(tap_item(&mut picker, Item::Back), Action::None);
+            assert_eq!((picker.page, picker.selected), (Page::Systems(0), item));
+            // No tile of the first screen lies under the button that does it,
+            // or two quick taps would be enough
+            let first = middle(&picker, item).unwrap();
+            assert_eq!(tap_item(&mut picker, item), Action::None);
+            assert_eq!(picker.item_at(first), None);
+            assert_eq!(tap_item(&mut picker, Item::Confirm), action);
+        }
+    }
+
+    #[test]
+    fn a_second_quick_tap_starts_nothing() {
+        let systems = [installed("Omarchy A"), installed("Debian")];
+        let mut picker = open_full(&systems, IPAD);
+        tap_item(&mut picker, Item::PowerOff);
+        let back = middle(&picker, Item::Back);
+        assert_eq!(tap_item(&mut picker, Item::Back), Action::None);
+        // Wherever Back was: every place of the systems' page is as deaf
+        let places = picker.places();
+        for item in places.iter().map(|p| p.0) {
+            for at in [back, middle(&picker, item)] {
+                assert_eq!(picker.touch(at), Action::None);
+                assert_eq!(picker.touch(None), Action::None);
+            }
+        }
+        assert_eq!(picker.page, Page::Systems(0));
+        // Also if it comes in time and stays
+        picker.touch(middle(&picker, Item::System(0)));
+        let now = picker.now + PAGE_SETTLES;
+        picker.poll(now, 0);
+        picker.finger = Finger::Lost;
+        picker.touch(middle(&picker, Item::System(0)));
+        assert_eq!(picker.touch(None), Action::None);
+        assert_eq!(tap_item(&mut picker, Item::System(0)), Action::Start);
+    }
+
+    #[test]
+    fn a_held_volume_key_does_not_take_a_tap_away() {
+        let mut picker = open_full(&[installed("Omarchy A"), installed("Debian")], IPAD);
+        let debian = middle(&picker, Item::System(1)).unwrap();
+        for now in 0..200 {
+            picker.poll(now * 10, KEY_DOWN);
+            picker.touch(None);
+        }
+        assert_eq!(picker.touch(Some(debian)), Action::None);
+        for now in 200..400 {
+            picker.poll(now * 10, KEY_DOWN);
+            assert_eq!(picker.touch(Some(debian)), Action::None);
+        }
+        assert_eq!(picker.touch(None), Action::Start);
+        assert_eq!(picker.selected, Item::System(1));
+    }
+
+    #[test]
+    fn the_keys_reach_everything() {
+        let mut picker = open_full(&[installed("Omarchy A"), installed("Debian")], IPAD);
+        press(&mut picker, 0, KEY_UP);
+        assert_eq!(picker.selected, Item::PowerOff);
+        // Two quick presses only go there and back
+        assert_eq!(press(&mut picker, 10, KEY_START), Action::None);
+        assert_eq!(picker.selected, Item::Back);
+        assert_eq!(press(&mut picker, 20, KEY_START), Action::None);
+        assert_eq!(picker.selected, Item::PowerOff);
+        for (item, action) in [
+            (Item::PowerOff, Action::PowerOff),
+            (Item::Recovery, Action::Recovery),
+        ] {
+            while picker.selected != item {
+                press(&mut picker, 30, KEY_UP);
+            }
+            assert_eq!(press(&mut picker, 40, KEY_START), Action::None);
+            press(&mut picker, 50, KEY_UP);
+            assert_eq!(picker.selected, Item::Confirm);
+            assert_eq!(press(&mut picker, 60, KEY_START), action);
+            press(&mut picker, 70, KEY_DOWN);
+            assert_eq!(press(&mut picker, 80, KEY_START), Action::None);
+        }
+        // Held keys never go through both steps
+        let mut picker = open_full(&[installed("Omarchy A"), installed("Debian")], IPAD);
+        press(&mut picker, 0, KEY_UP);
+        for now in 100..5000 {
+            assert_eq!(picker.poll(now, KEY_START), Action::None);
+        }
+    }
+
+    #[test]
+    fn devices_without_them_offer_neither() {
+        let systems = [installed("Omarchy A"), installed("Debian")];
+        let picker = open(&systems_disk(&systems, "", true), IPAD, "iPadOS").unwrap();
+        let items: Vec<Item> = picker.places().iter().map(|p| p.0).collect();
+        assert_eq!(items, [0, 1, 2].map(Item::System));
+        assert_eq!(picker.choices(), items);
+    }
+
+    #[test]
     fn tiles_are_apart_and_on_the_screen() {
         for (screen, _) in SCREENS {
             for count in [1, 2, 3, 4, 5, 8, 9, 20] {
@@ -1434,6 +1766,8 @@ mod tests {
                 ) else {
                     panic!("does not open");
                 };
+                picker.recovery = true;
+                picker.power_off = true;
                 let mut seen = Vec::new();
                 loop {
                     let places = picker.places();
@@ -1460,6 +1794,12 @@ mod tests {
                 }
                 // iOS is the last one
                 assert_eq!(seen, (0..=count).collect::<Vec<_>>(), "{:?}", screen);
+                for page in [Page::Recovery, Page::PowerOff] {
+                    picker.turn_to(page, Item::Back);
+                    let top = picker.places()[0].1;
+                    assert!(top.y + top.height <= picker.layout.footer_top());
+                    assert!(picker.page_height() <= picker.layout.footer_top());
+                }
             }
         }
     }
@@ -1469,6 +1809,20 @@ mod tests {
         for (screen, _) in SCREENS {
             let mut picker = open_full(&[installed("A"), installed("B")], screen);
             let l = picker.layout;
+            for page in [Page::Recovery, Page::PowerOff] {
+                picker.page = page;
+                let (title, lines, _) = page.text().unwrap();
+                assert!(picker.text.width(title, l.px(l.title_size)) <= l.width);
+                let size = l.px(picker.page_size());
+                for text in lines {
+                    assert!(
+                        picker.text.width(text, size) <= l.width,
+                        "{:?} {}",
+                        screen,
+                        text
+                    );
+                }
+            }
             let (small, room) = (l.px(l.small_size), l.px(l.tile_width - 8));
             for note in [
                 "Kernel file damaged",
@@ -1483,6 +1837,14 @@ mod tests {
                 assert!(bottom <= l.px(l.tile_height), "{:?} {}", screen, note);
                 assert!(lines.iter().all(|t| picker.text.width(t, small) <= room));
             }
+            let small = if l.bar_icon == 0 {
+                l.small_size
+            } else {
+                l.name_size - 2
+            };
+            let before = if l.bar_icon == 0 { 0 } else { l.bar_icon + 12 };
+            let word = picker.text.width("Power off", l.px(small));
+            assert!(word + l.px(before + 8) <= l.px(l.bar_width), "{:?}", screen);
         }
     }
 
@@ -1614,7 +1976,7 @@ mod tests {
         for _ in 0..3 {
             press(&mut picker, 0, KEY_UP);
         }
-        assert_eq!(picker.page, 0);
+        assert_eq!(picker.page, Page::Systems(0));
         // After the last page comes the first
         for _ in 0..31usize.div_ceil(per_page) {
             tap_item(&mut picker, Item::More);
@@ -1743,6 +2105,8 @@ mod tests {
         let two = [system("Omarchy A"), system("Debian")];
         for (screen, apple, name) in [(IPOD, "iOS", "ipod"), (IPAD, "iPadOS", "ipad")] {
             let mut picker = open(&systems_disk(&two, "", true), screen, apple).unwrap();
+            picker.recovery = true;
+            picker.power_off = true;
             picker.set_touch(true);
             picker.poll(0, 0);
             save(&mut picker, &format!("{}-default", name));
@@ -1751,6 +2115,10 @@ mod tests {
             picker.rows[1].problem = Some("Kernel file missing");
             picker.dirty = true;
             save(&mut picker, &format!("{}-problem", name));
+            for (page, end) in [(Page::Recovery, "recovery"), (Page::PowerOff, "off")] {
+                picker.turn_to(page, Item::Back);
+                save(&mut picker, &format!("{}-{}", name, end));
+            }
         }
         let many = [
             "Omarchy A",

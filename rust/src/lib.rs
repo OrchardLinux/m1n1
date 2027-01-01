@@ -27,6 +27,8 @@ pub mod gpu;
 pub mod lwvm;
 #[cfg(feature = "chainload")]
 pub mod picker;
+#[cfg(feature = "chainload")]
+pub mod power;
 pub mod print;
 #[cfg(feature = "chainload")]
 pub mod spi;
