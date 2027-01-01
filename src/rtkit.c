@@ -93,6 +93,7 @@ enum rtkit_power_state {
 struct rtkit_iop_ops {
     void (*cpu_start)(struct rtkit_dev *rtk);
     void (*cpu_stop)(struct rtkit_dev *rtk);
+    bool (*cpu_running)(struct rtkit_dev *rtk);
     bool (*can_recv)(struct rtkit_dev *rtk);
     bool (*recv_timeout)(struct rtkit_dev *rtk, struct rtkit_message *msg, u32 delay_usec);
     void (*init_fini)(struct rtkit_dev *rtk);
@@ -162,6 +163,11 @@ static void rtkit_asc_cpu_stop(struct rtkit_dev *rtk)
     asc_cpu_stop((asc_dev_t *)rtk->mbox);
 }
 
+static bool rtkit_asc_cpu_running(struct rtkit_dev *rtk)
+{
+    return asc_cpu_running((asc_dev_t *)rtk->mbox);
+}
+
 static bool rtkit_asc_can_recv(struct rtkit_dev *rtk)
 {
     return asc_can_recv((asc_dev_t *)rtk->mbox);
@@ -219,6 +225,7 @@ static void rtkit_asc_init_fini(struct rtkit_dev *rtk)
 static const struct rtkit_iop_ops __rtkit_asc_iop_ops = {
     .cpu_start = rtkit_asc_cpu_start,
     .cpu_stop = rtkit_asc_cpu_stop,
+    .cpu_running = rtkit_asc_cpu_running,
     .can_recv = rtkit_asc_can_recv,
     .recv_timeout = rtkit_asc_recv_timeout,
     .init_fini = rtkit_asc_init_fini,
@@ -236,6 +243,11 @@ static void rtkit_akf_cpu_start(struct rtkit_dev *rtk)
 static void rtkit_akf_cpu_stop(struct rtkit_dev *rtk)
 {
     akf_cpu_stop((akf_dev_t *)rtk->mbox);
+}
+
+static bool rtkit_akf_cpu_running(struct rtkit_dev *rtk)
+{
+    return akf_cpu_running((akf_dev_t *)rtk->mbox);
 }
 
 static bool rtkit_akf_can_recv(struct rtkit_dev *rtk)
@@ -287,6 +299,7 @@ static bool rtkit_akf_recv_timeout(struct rtkit_dev *rtk, struct rtkit_message *
 static const struct rtkit_iop_ops __rtkit_akf_iop_ops = {
     .cpu_start = rtkit_akf_cpu_start,
     .cpu_stop = rtkit_akf_cpu_stop,
+    .cpu_running = rtkit_akf_cpu_running,
     .can_recv = rtkit_akf_can_recv,
     .recv_timeout = rtkit_akf_recv_timeout,
     .send = rtkit_akf_send,
@@ -418,13 +431,12 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
 
 bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_t sz)
 {
+    sz = ALIGN_UP(sz, 16384);
     bfr->bfr = memalign(SZ_16K, sz);
     if (!bfr->bfr) {
         rtkit_printf("unable to allocate %zu buffer\n", sz);
         return false;
     }
-
-    sz = ALIGN_UP(sz, 16384);
 
     bfr->sz = sz;
     if (!rtkit_map(rtk, bfr->bfr, sz, &bfr->dva))
@@ -447,8 +459,11 @@ bool rtkit_free_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr)
         return false;
 
     free(bfr->bfr);
+    bfr->bfr = NULL;
+    bfr->dva = 0;
+    bfr->sz = 0;
 
-    return false;
+    return true;
 }
 
 static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *msg,
@@ -814,7 +829,10 @@ bool rtkit_boot(rtkit_dev_t *rtk)
     if (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))
         return false;
 
-    while (rtk->iop_power != RTKIT_POWER_ON) {
+    u64 timeout = timeout_calculate(5000000);
+    while (!timeout_expired(timeout)) {
+        if (rtk->iop_power == RTKIT_POWER_ON)
+            break;
         struct rtkit_message rtk_msg;
         bool handled = false;
         int ret = rtkit_recv(rtk, &rtk_msg);
@@ -830,6 +848,10 @@ bool rtkit_boot(rtkit_dev_t *rtk)
                 rtkit_printf("unexpected message to non-system endpoint 0x%02x during boot: %lx\n",
                              rtk_msg.ep, rtk_msg.msg);
         }
+    }
+    if (rtk->iop_power != RTKIT_POWER_ON) {
+        rtkit_printf("IOP boot power-on acknowledgement timed out\n");
+        return false;
     }
 
     /* this enables syslog */
@@ -859,10 +881,14 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ta
         rtkit_printf("unable to send shutdown message\n");
         return false;
     }
+    rtk->ap_power = 0xff;
 
-    while (rtk->ap_power != RTKIT_POWER_QUIESCED) {
+    u64 timeout = timeout_calculate(2000000);
+    while (!timeout_expired(timeout)) {
         /* Workaround for iOS 10 RTKit acknowledging AP power state 0x0 during sleep */
-        if (rtk->protocol_ver < 11 && rtk->ap_power == RTKIT_POWER_OFF)
+        if (rtk->protocol_ver > 0 && rtk->protocol_ver < 11 && rtk->ap_power == RTKIT_POWER_OFF)
+            break;
+        if (rtk->ap_power == RTKIT_POWER_QUIESCED)
             break;
 
         struct rtkit_message rtk_msg;
@@ -883,14 +909,24 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ta
             return false;
         }
     }
+    if (rtk->ap_power != RTKIT_POWER_QUIESCED &&
+        !(rtk->protocol_ver > 0 && rtk->protocol_ver < 11 && rtk->ap_power == RTKIT_POWER_OFF)) {
+        rtkit_printf("AP power quiesce acknowledgement timed out (ap_power=%#x)\n",
+                     rtk->ap_power);
+        return false;
+    }
 
     msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) | FIELD_PREP(MGMT_PWR_STATE, target);
     if (!rtk->iop_ops->send(rtk, &msg)) {
         rtkit_printf("unable to send shutdown message\n");
         return false;
     }
+    rtk->iop_power = 0xff;
 
-    while (rtk->iop_power != target) {
+    timeout = timeout_calculate(2000000);
+    while (!timeout_expired(timeout)) {
+        if (rtk->iop_power == target)
+            break;
         struct rtkit_message rtk_msg;
         int ret = rtkit_recv(rtk, &rtk_msg);
         bool handled = false;
@@ -909,6 +945,11 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ta
             return false;
         }
     }
+    if (rtk->iop_power != target) {
+        rtkit_printf("IOP power acknowledgement timed out (iop_power=%#x)\n",
+                     rtk->iop_power);
+        return false;
+    }
 
     return true;
 }
@@ -920,12 +961,18 @@ bool rtkit_quiesce(rtkit_dev_t *rtk)
 
 bool rtkit_sleep(rtkit_dev_t *rtk)
 {
-    int ret = rtkit_switch_power_state(rtk, RTKIT_POWER_SLEEP);
-    if (ret < 0)
-        return ret;
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_SLEEP))
+        return false;
 
     rtk->iop_ops->cpu_stop(rtk);
-    return 0;
+    if (rtk->iop_ops->cpu_running) {
+        udelay(10000);
+        if (rtk->iop_ops->cpu_running(rtk)) {
+            rtkit_printf("IOP CPU still running after sleep stop request\n");
+            return false;
+        }
+    }
+    return true;
 }
 
 u8 rtkit_protocol_version(rtkit_dev_t *rtk)
