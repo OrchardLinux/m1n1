@@ -23,4 +23,8 @@ int i2c_smbus_read8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val);
 int i2c_read_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 *val);
 int i2c_write_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 val);
 
+/* The same with 16-bit register numbers, high byte first */
+int i2c_read_reg16_8(i2c_dev_t *dev, u8 addr, u16 reg, u8 *val);
+int i2c_write_reg16_8(i2c_dev_t *dev, u8 addr, u16 reg, u8 val);
+
 #endif
