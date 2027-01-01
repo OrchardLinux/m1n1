@@ -251,10 +251,10 @@ static const char *apple_system(void)
     return "iOS";
 }
 
-/* Called from Rust: the picker's column of the screen, pixels as b, g, r, 0. */
-void bootmgr_paint_picker(u32 x, u32 width, u32 height, const void *pixels)
+/* Called from Rust: a part of the picker's screen, pixels as b, g, r, 0. */
+void bootmgr_paint_picker(u32 x, u32 y, u32 width, u32 height, u32 stride, const void *pixels)
 {
-    fb_blit(x, 0, width, height, (void *)pixels, width, PIX_FMT_XBGR);
+    fb_blit(x, y, width, height, (void *)pixels, stride, PIX_FMT_XBGR);
 }
 
 /* A volume key is down, in two looks so that a glitch is not taken for one. */
@@ -361,7 +361,8 @@ int bootmgr_autoboot(void)
             if (bootmgr_poll())
                 return 0;
         }
-        return -1;
+        /* The first picture takes longest, and the host that USB is about to find won't wait */
+        return bootmgr_poll() ? 0 : -1;
     }
     int ret = bootmgr_start(NULL, NULL, 0);
     if (!ret)
