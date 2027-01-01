@@ -692,6 +692,11 @@ impl ADTProperty {
         Ok(self.size as usize)
     }
 
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: as in str(), the ADT has `size` bytes from here on
+        unsafe { core::slice::from_raw_parts(self.value.as_ptr(), self.size as usize) }
+    }
+
     pub fn u32(&self) -> Result<u32, AdtError> {
         if self.size != 4 {
             return Err(AdtError::BadLength);

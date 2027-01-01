@@ -32,6 +32,8 @@ pub mod print;
 pub mod spi;
 #[cfg(feature = "chainload")]
 pub mod storage;
+#[cfg(feature = "chainload")]
+pub mod touch;
 pub mod usb4;
 
 #[cfg(not(test))]
