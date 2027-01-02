@@ -708,11 +708,26 @@ pub(crate) fn read_splash<IO: ReadWriteSeek>(
     Ok((data, width, height))
 }
 
+/// Whether these options keep Linux's console off the screen: `fbcon=map:9`, as
+/// installs write it, or `quiet`. The kernel takes the last `map`
+/// that isn't empty.
+fn quiet(options: &str) -> bool {
+    let words = || options.split_ascii_whitespace();
+    let map = words()
+        .filter_map(|word| word.strip_prefix("fbcon="))
+        .flat_map(|value| value.split(','))
+        .filter_map(|option| option.strip_prefix("map:"))
+        .filter(|map| !map.is_empty())
+        .last();
+    map == Some("9") || words().any(|word| word == "quiet")
+}
+
 /// Checks the entries again and loads the bootable entry `id`, or the default
 /// entry if `id` is `None`; the id it loaded is in `Loaded::id`. `alloc(size,
 /// align)` gives memory that stays valid after this returns. If `paint` is
-/// given, the entry's splash goes to it before anything else is loaded; a
-/// missing or broken splash only costs the picture.
+/// given, the entry's splash goes to it before anything else is loaded, unless
+/// the entry shows its console on the screen; a missing or broken splash only
+/// costs the picture.
 pub fn load_entry<IO, F, A>(
     open: F,
     id: Option<&str>,
@@ -751,9 +766,13 @@ where
 
         let path = entry.get("linux").unwrap_or_default();
         if let Some(paint) = paint {
-            match read_splash(dir, path) {
-                Ok((pixels, width, height)) => paint(Ok((&pixels, width, height))),
-                Err(problem) => paint(Err(problem)),
+            if quiet(&entry.options()) {
+                match read_splash(dir, path) {
+                    Ok((pixels, width, height)) => paint(Ok((&pixels, width, height))),
+                    Err(problem) => paint(Err(problem)),
+                }
+            } else {
+                paint(Err("the console is on the screen".to_string()));
             }
         }
         let (size, head) = probe(dir, path)?;
@@ -1714,6 +1733,53 @@ pub(crate) mod tests {
         .err()
         .unwrap();
         assert_eq!(err, "No boot entry nope");
+    }
+
+    #[test]
+    fn only_a_quiet_entry_paints_its_splash() {
+        let img = image();
+        // What installs write, and what people change it to
+        for (options, painted) in [
+            ("rw rootwait fbcon=map:9 vt.global_cursor_default=0", true),
+            ("rw fbcon=map:9 fbcon=font:TER16x32", true),
+            ("rw fbcon=font:TER16x32,map:9", true),
+            ("rw quiet", true),
+            ("rw", false),
+            ("rw console=tty0 loglevel=7", false),
+            ("rw fbcon=map:9 console=tty0 fbcon=map:0", false),
+            ("rw fbcon=map:9 fbcon=map:", true),
+            ("rw systemd.show_status=quiet", false),
+        ] {
+            let entry = entry_text("Omarchy", "7.4.0")
+                .replace(" rw\noptions quiet\n", &format!(" {}\n", options));
+            let files: Vec<(&str, &[u8])> = vec![
+                ("/loader/entries/a.conf", entry.as_bytes()),
+                ("/tok/7.4.0/linux", &img),
+                ("/tok/7.4.0/initrd", b"070701"),
+                (
+                    "/tok/7.4.0/splash",
+                    b"OSPL\x01\0\0\0\x01\0\0\0\x01\x02\x03\0",
+                ),
+                ("/tok/7.4.0/t8010-j71b.dtb", DTB),
+            ];
+            let d = disk(&files, false);
+            let mut seen = Vec::new();
+            let mut paint = |s: Result<(&[u8], u32, u32), String>| seen.push(s.is_ok());
+            let loaded = load_entry(
+                |lba, blocks| open_mem(&d, lba, blocks),
+                Some("a"),
+                Wanted::File("t8010-j71b.dtb"),
+                |size, align| {
+                    let block = vec![0u8; size + align].leak();
+                    let at = block.as_ptr().align_offset(align);
+                    block[at..].as_mut_ptr()
+                },
+                Some(&mut paint),
+            )
+            .unwrap();
+            assert_eq!(seen, [painted], "{}", options);
+            assert!(loaded.options.ends_with(options));
+        }
     }
 
     #[test]
