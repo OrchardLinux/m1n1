@@ -687,6 +687,21 @@ fn read_into<IO: ReadWriteSeek>(dir: &Dir<IO>, path: &str, dst: &mut [u8]) -> Re
         .map_err(|_| format!("{}: read error", path))
 }
 
+/// Reads a whole file of at most `most` bytes.
+pub(crate) fn read_whole<IO: ReadWriteSeek>(
+    dir: &Dir<IO>,
+    path: &str,
+    most: usize,
+) -> Result<Vec<u8>, String> {
+    let (size, _) = probe(dir, path)?;
+    if size > most as u64 {
+        return Err(format!("{}: too large", path));
+    }
+    let mut data = vec![0; size as usize];
+    read_into(dir, path, &mut data)?;
+    Ok(data)
+}
+
 pub const SPLASH_MAGIC: &[u8; 4] = b"OSPL";
 
 /// Reads the entry's splash (`splash` next to its kernel): `OSPL`, width and
