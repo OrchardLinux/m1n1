@@ -163,6 +163,16 @@ static void *unpack_kernel(void *image, size_t size)
  */
 #define BOOT_FAILED_LATE -2
 
+/* Without storage no other system can be chosen, so the reason takes the screen. */
+static int failed_late(const char *why)
+{
+    fb_show_text();
+    printf("\nbootmgr: %s; storage is shut down\n"
+           "The system did not start. Restart the device to try again.\n",
+           why);
+    return BOOT_FAILED_LATE;
+}
+
 int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
 {
     char id[MAX_NAME], devicetree[MAX_NAME];
@@ -216,24 +226,20 @@ int bootmgr_start(const char *id_arg, const char *devicetree_arg, u64 flags)
     main_storage_shutdown();
     buttons_shutdown(); /* the SMC is Linux's from here on */
 
-    if (kboot_set_chosen("bootargs", files.options) < 0) {
-        printf("bootmgr: could not set the boot arguments; storage is shut down\n");
-        return BOOT_FAILED_LATE;
-    }
+    if (kboot_set_chosen("bootargs", files.options) < 0)
+        return failed_late("could not set the boot arguments");
     if (files.initrd_size)
         kboot_set_initrd(files.initrd, files.initrd_size);
 
     smp_start_secondaries();
     mitigations_perform();
 
-    if (kboot_prepare_dt(files.devicetree)) {
-        printf("bootmgr: could not prepare the device tree; storage is shut down\n");
-        return BOOT_FAILED_LATE;
-    }
+    if (kboot_prepare_dt(files.devicetree))
+        return failed_late("could not prepare the device tree");
     printf("bootmgr: starting %s\n", id_arg ? id : "the default entry");
     int ret = kboot_boot(kernel);
     if (ret)
-        return BOOT_FAILED_LATE;
+        return failed_late("could not start the kernel");
     picker_close();
     return 0;
 }
@@ -330,11 +336,13 @@ bool bootmgr_poll(void)
     if (!ret)
         return true;
 
+    if (ret == BOOT_FAILED_LATE) {
+        picker_close(); /* the reason stays on the screen; only a host can go on */
+        return false;
+    }
     fb_fill(0, 0, fb.width, fb.height, int2rgb(0));
     rust_picker_failed(picker);
     rust_picker_poll(picker, now, 0);
-    if (ret == BOOT_FAILED_LATE)
-        picker_close(); /* the reason stays on the screen; only a host can go on */
     return false;
 }
 
@@ -357,7 +365,8 @@ int bootmgr_autoboot(void)
     }
     bool keys = !is_mac && buttons_init();
     if (picker_open(keys, keys && volume_held(), false)) {
-        while (rust_picker_counting(picker)) {
+        /* A start that failed late has closed the picker */
+        while (picker && rust_picker_counting(picker)) {
             if (bootmgr_poll())
                 return 0;
         }

@@ -604,6 +604,20 @@ void fb_set_active(bool active)
         iodev_console_kick();
 }
 
+/* For an error that ends the start: text on a black screen, in a quiet build, too. */
+void fb_show_text(void)
+{
+    if (!console.initialized)
+        return;
+
+    memset32(fb.ptr, 0, fb.size);
+    console.cursor.col = 0;
+    console.cursor.row = 0;
+    console.active = true;
+    fb_update();
+    iodev_console_kick();
+}
+
 void fb_shutdown(bool restore_logo)
 {
     if (!console.initialized)
