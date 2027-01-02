@@ -459,6 +459,18 @@ void mmu_map_framebuffer(u64 addr, size_t size)
     mmu_add_mapping(addr, addr, size, MAIR_IDX_NORMAL_NC, PERM_RW_EL0);
 }
 
+/*
+ * How much of the RAM's beginning iBoot has protected. On the A8X that is all
+ * of it below phys_base (the memory controller's 0x200000484 has the same end),
+ * and like other carveouts it must not even be read ahead.
+ */
+static u64 protected_ram_start(void)
+{
+    if (chip_id != T7001)
+        return 0;
+    return ALIGN_DOWN(cur_boot_args.phys_base - ram_base, PAGE_SIZE);
+}
+
 static void mmu_add_default_mappings(void)
 {
     ram_base = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
@@ -475,7 +487,11 @@ static void mmu_add_default_mappings(void)
      * With SPRR enabled, this becomes RW.
      * This range includes all real RAM, including carveouts
      */
-    mmu_add_mapping(ram_base, ram_base, mem_size_actual, MAIR_IDX_NORMAL, PERM_RWX);
+    u64 low = protected_ram_start();
+    u64 ram_start = ram_base + low;
+    if (low)
+        printf("MMU: 0x%lx..0x%lx is protected, not mapped\n", ram_base, ram_start);
+    mmu_add_mapping(ram_start, ram_start, mem_size_actual - low, MAIR_IDX_NORMAL, PERM_RWX);
 
     /*
      * Unmap carveout regions. Where the memory controller's carveouts cannot
@@ -502,19 +518,22 @@ static void mmu_add_default_mappings(void)
      * read/writable/exec by EL0 (but not executable by EL1)
      * With SPRR enabled, this becomes RX_EL0.
      */
-    mmu_add_mapping(ram_base | REGION_RWX_EL0, ram_base, ram_size, MAIR_IDX_NORMAL, PERM_RWX_EL0);
+    mmu_add_mapping(ram_start | REGION_RWX_EL0, ram_start, ram_size - low, MAIR_IDX_NORMAL,
+                    PERM_RWX_EL0);
     /*
      * Create mapping for RAM from 0x98_0000_0000,
      * read/writable by EL0 (but not executable by EL1)
      * With SPRR enabled, this becomes RW_EL0.
      */
-    mmu_add_mapping(ram_base | REGION_RW_EL0, ram_base, ram_size, MAIR_IDX_NORMAL, PERM_RW_EL0);
+    mmu_add_mapping(ram_start | REGION_RW_EL0, ram_start, ram_size - low, MAIR_IDX_NORMAL,
+                    PERM_RW_EL0);
     /*
      * Create mapping for RAM from 0xa8_0000_0000,
      * read/executable by EL1
      * This allows executing from dynamic regions in EL1
      */
-    mmu_add_mapping(ram_base | REGION_RX_EL1, ram_base, ram_size, MAIR_IDX_NORMAL, PERM_RX_EL0);
+    mmu_add_mapping(ram_start | REGION_RX_EL1, ram_start, ram_size - low, MAIR_IDX_NORMAL,
+                    PERM_RX_EL0);
 
     /*
      * Create four separate full mappings of MMIO space, with different access types
