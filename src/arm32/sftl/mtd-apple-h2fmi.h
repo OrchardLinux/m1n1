@@ -116,6 +116,23 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 			*geometry = g;
 			return 0;
 		}
+		/*
+		 * Both 16 GB packages also come reporting cau-bits 1, in the
+		 * parameters and in the ADT's flash-controller0/disk: the
+		 * 1056-block one on an iPhone 5 (N42, iOS 10.3.4) and two iPad 4
+		 * (P101), the 1064-block one on an iPad mini 1 (P105, iOS 9.3.5).
+		 * CAU 1 stays at bit 19; only the SLC view's bit moves, from 23
+		 * to 20 (h2fmi_slc_row()). With it there, the iPhone 5's VFL,
+		 * its maps (1048 superblocks) and its LwVM and HFS+ headers
+		 * read through this code (2027-01-02).
+		 */
+		if (g.caus == 2 && g.cau_bits == 1 &&
+		    (g.blocks == 1056 || g.blocks == 1064) &&
+		    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+		    g.page_bits == 8) {
+			*geometry = g;
+			return 0;
+		}
 		return -EOPNOTSUPP;
 	}
 	if (raw_bytes == H2FMI_PAGE_RAW_8K) {
