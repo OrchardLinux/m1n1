@@ -3,6 +3,19 @@
 > boots iPhones and iPads with. m1n1 work for Orchard is a pull request here, not in
 > the orchard repository. Don't send it to Asahi or Hoolock.
 
+## Orchard Home button calibration
+
+On devices with an AOP `turtle` force sensor, m1n1 forwards the button module
+revision and the calibration records iBoot resolved for this device to the
+matching Linux device tree node. This requires a kernel with the Home button
+driver and a `turtle` node. Unresolved `syscfg/` references are skipped.
+
+If Linux reports incomplete calibration, check the property names under
+`/proc/device-tree/soc/aop@*/turtle/`. Look for `apple,bt-pico-cal`,
+`apple,orb-offset-cal`, `apple,bt-inverse-filter-cal` and
+`apple,turtle-hot-probe-cal`. Keep the contents private. Verify a press and
+release on the Apple Home Button input device separately.
+
 # m1n1: A bootloader and experimentation playground for Apple Silicon
 
 ## Building
