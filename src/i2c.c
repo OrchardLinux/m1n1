@@ -18,6 +18,7 @@
 #define PASEMI_STATUS            0x14
 #define PASEMI_STATUS_XFER_BUSY  BIT(28)
 #define PASEMI_STATUS_XFER_ENDED BIT(27)
+#define PASEMI_STATUS_XFER_NACK  BIT(21)
 
 #define PASEMI_CONTROL          0x1c
 #define PASEMI_CONTROL_CLEAR_RX BIT(10)
@@ -242,4 +243,42 @@ int i2c_write_reg8(i2c_dev_t *dev, u8 addr, u8 reg, u8 val)
     i2c_clear_status(dev);
 
     return i2c_xfer_write(dev, addr, 1, 1, bfr, sizeof(bfr));
+}
+
+/* For a transfer that has ended: the chip took every byte. */
+static bool i2c_acked(i2c_dev_t *dev)
+{
+    return !(read32(dev->base + PASEMI_STATUS) & PASEMI_STATUS_XFER_NACK);
+}
+
+int i2c_read_reg16_8(i2c_dev_t *dev, u8 addr, u16 reg, u8 *val)
+{
+    u8 bfr[2] = {reg >> 8, reg};
+
+    i2c_clear_fifos(dev);
+    i2c_clear_status(dev);
+
+    if (i2c_xfer_write(dev, addr, 1, 0, bfr, sizeof(bfr)))
+        return -1;
+
+    i2c_xfer_start_read(dev, addr, 1);
+    if (i2c_xfer_read(dev, val, 1) != 1)
+        return -1;
+
+    if (poll32(dev->base + PASEMI_STATUS, PASEMI_STATUS_XFER_ENDED, PASEMI_STATUS_XFER_ENDED,
+               50000))
+        return -1;
+    return i2c_acked(dev) ? 0 : -1;
+}
+
+int i2c_write_reg16_8(i2c_dev_t *dev, u8 addr, u16 reg, u8 val)
+{
+    u8 bfr[3] = {reg >> 8, reg, val};
+
+    i2c_clear_fifos(dev);
+    i2c_clear_status(dev);
+
+    if (i2c_xfer_write(dev, addr, 1, 1, bfr, sizeof(bfr)))
+        return -1;
+    return i2c_acked(dev) ? 0 : -1;
 }
