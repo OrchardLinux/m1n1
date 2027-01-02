@@ -71,6 +71,7 @@ akf_dev_t *akf_init(const char *path)
         akf->base = base + AKF_V2_OFF;
     } else {
         printf("akf: Unsupported compatible\n");
+        free(akf);
         return NULL;
     }
 
@@ -109,7 +110,9 @@ bool akf_map_preloaded_fw(akf_dev_t *akf)
     write32(akf->cpu_base + AKF_REMAP_SIZE_HI, size >> 32);
     /* 0 = BE, 1 = LE */
     write32(akf->cpu_base + AKF_ENDIANNESS, 1);
-    write32(akf->cpu_base + AKF_UNK_80C, 0);
+    /* S5L8960X (A7) uses AKF_UNK_80C=0x2 for preloaded firmware remapping. */
+    if (!adt_is_compatible(adt, akf->iop_node, "iop,s5l8960x"))
+        write32(akf->cpu_base + AKF_UNK_80C, 0);
 
     return true;
 }
