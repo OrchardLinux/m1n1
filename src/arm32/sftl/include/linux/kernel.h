@@ -251,6 +251,12 @@ static inline u64 div_u64(u64 a, u32 b)
     return a / b;
 }
 
+static inline u64 div_u64_rem(u64 a, u32 b, u32 *rem)
+{
+    *rem = a % b;
+    return a / b;
+}
+
 void *memchr_inv(const void *start, int c, size_t bytes);
 void sort(void *base, size_t num, size_t size, int (*cmp)(const void *, const void *),
           void (*swap_func)(void *, void *, int));
