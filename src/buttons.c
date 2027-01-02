@@ -59,8 +59,12 @@ static bool button_find(struct button *button, int node)
         if (gpio < 0 || ADT_GETPROP(adt, gpio, "AAPL,phandle", &phandle) < 0 ||
             phandle != func[0] || adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0)
             return false;
+#ifdef __arm__
+        /* 32-bit Apple ADTs (S5L8930X..S5L8955X) encode GPIO pins as (port << 8) | bit (8/port). */
+        u32 pin = ((func[2] >> 8) << 3) | (func[2] & 7);
+        button->reg = base + 4 * pin;
+#else
         button->reg = base + 4 * func[2];
-#ifndef __arm__
         mask32(button->reg, GPIO_INPUT_MASK, GPIO_INPUT);
 #endif
         return true;

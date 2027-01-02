@@ -290,8 +290,18 @@ static const struct sftl_geometry sftl_32gb = {
 	.subblocks = 2032, .vfl_pages = 128, .vfl_first = 2032,
 	.bootstrap = { 2041 }, .nr_bootstrap = 1,
 	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
-	.disk_pages = 7812500, .lpages = 7812516, .hidden_tail_type2 = true,
-	.degrade_remnants = true, .lpp = 2, .reused_names = true, .moved_epochs = true,
+	.disk_pages = 7812500, .lpages = 7812516,
+	.summary_sequences = true, .degrade_remnants = true,
+	.hidden_tail_type2 = true, .lpp = 2,
+	.footer_chunks = 16,
+	.cut_summaries = true,
+	.reused_names = true, .moved_epochs = true,
+	.older_epoch_subtype1 = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
+	.torn_context_loses = true,
+	.retire_tokens = true,
 };
 
 /*
