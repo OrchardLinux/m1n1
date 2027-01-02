@@ -27,9 +27,15 @@ pub mod gpu;
 pub mod lwvm;
 #[cfg(feature = "chainload")]
 pub mod picker;
+#[cfg(feature = "chainload")]
+pub mod power;
 pub mod print;
 #[cfg(feature = "chainload")]
+pub mod spi;
+#[cfg(feature = "chainload")]
 pub mod storage;
+#[cfg(feature = "chainload")]
+pub mod touch;
 pub mod usb4;
 
 #[cfg(not(test))]

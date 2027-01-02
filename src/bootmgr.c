@@ -8,6 +8,7 @@
 #include "cpufreq.h"
 #include "fb.h"
 #include "heapblock.h"
+#include "iodev.h"
 #include "kboot.h"
 #include "mitigations.h"
 #include "smp.h"
@@ -76,6 +77,8 @@ int rust_boot_entry_load(const char *id, const char *devicetree, bool splash, u3
 /* The boot picker, rust/src/picker.rs */
 #define PICKER_START      1
 #define PICKER_RESTART    2
+#define PICKER_RECOVERY   3
+#define PICKER_POWER_OFF  4
 #define PICKER_POLL_MSECS 10
 
 void *rust_picker_open(u32 width, u32 height, const char *apple, bool keys, bool held, bool failed);
@@ -84,6 +87,7 @@ bool rust_picker_counting(const void *picker);
 bool rust_picker_entry(const void *picker, char *id, size_t size);
 void rust_picker_failed(void *picker);
 void rust_picker_free(void *picker);
+bool rust_power_off(void); /* rust/src/power.rs */
 
 static void *picker;
 
@@ -251,10 +255,10 @@ static const char *apple_system(void)
     return "iOS";
 }
 
-/* Called from Rust: the picker's column of the screen, pixels as b, g, r, 0. */
-void bootmgr_paint_picker(u32 x, u32 width, u32 height, const void *pixels)
+/* Called from Rust: a part of the picker's screen, pixels as b, g, r, 0. */
+void bootmgr_paint_picker(u32 x, u32 y, u32 width, u32 height, u32 stride, const void *pixels)
 {
-    fb_blit(x, 0, width, height, (void *)pixels, width, PIX_FMT_XBGR);
+    fb_blit(x, y, width, height, (void *)pixels, stride, PIX_FMT_XBGR);
 }
 
 /* A volume key is down, in two looks so that a glitch is not taken for one. */
@@ -264,6 +268,29 @@ static bool volume_held(void)
 
     mdelay(PICKER_POLL_MSECS);
     return keys & buttons_read() & (BUTTON_VOLUP | BUTTON_VOLDOWN);
+}
+
+/*
+ * Never returns: if the power stays on, the device restarts, which is better
+ * than a dark screen that empties the battery. With a charger it
+ * always does, and the boot program may leave it off then.
+ */
+static void power_off(void)
+{
+    printf("bootmgr: switching off\n");
+    /* The key that chose this must not count as one that starts the device */
+    for (int i = 0; i < 3000 / PICKER_POLL_MSECS && buttons_read(); i++)
+        mdelay(PICKER_POLL_MSECS);
+    mdelay(100);
+    bootmgr_close();
+    main_storage_shutdown();
+    iodev_console_flush();
+    if (!rust_power_off()) { /* waits, too */
+        fb_show_text();
+        printf("\nThe device is still on, and restarts now.\n");
+        mdelay(5000);
+    }
+    flush_and_reboot();
 }
 
 static bool picker_open(bool keys, bool held, bool failed)
@@ -319,6 +346,14 @@ bool bootmgr_poll(void)
             bootmgr_close();
             main_storage_shutdown();
             flush_and_reboot();
+        case PICKER_RECOVERY:
+            printf("bootmgr: restarting; the Home button leads to recovery mode\n");
+            bootmgr_close();
+            main_storage_shutdown();
+            flush_and_reboot();
+        case PICKER_POWER_OFF:
+            power_off();
+            return false;
         default:
             return false;
     }
@@ -361,7 +396,8 @@ int bootmgr_autoboot(void)
             if (bootmgr_poll())
                 return 0;
         }
-        return -1;
+        /* The first picture takes longest, and the host that USB is about to find won't wait */
+        return bootmgr_poll() ? 0 : -1;
     }
     int ret = bootmgr_start(NULL, NULL, 0);
     if (!ret)
